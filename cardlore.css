@@ -256,6 +256,46 @@
 .cardlore_status_warn { display: block; background: rgba(230, 170, 40, 0.18); color: #eec357; }
 .cardlore_status_error { display: block; background: rgba(230, 60, 60, 0.18); color: #ff8a8a; }
 
+/* 输入体量提示：素材超过单次适配上限时常驻在输入框下方 */
+.cardlore_budget {
+    display: none;
+    padding: 5px 9px;
+    border-radius: 6px;
+    border-left: 3px solid transparent;
+    font-size: 0.82em;
+    line-height: 1.45;
+    white-space: pre-wrap;
+    word-break: break-all;
+}
+
+.cardlore_budget_warn {
+    display: block;
+    background: rgba(230, 170, 40, 0.14);
+    border-left-color: #e6aa28;
+    color: #eec357;
+}
+
+.cardlore_budget_block {
+    display: block;
+    background: rgba(230, 60, 60, 0.14);
+    border-left-color: #e63c3c;
+    color: #ff8a8a;
+}
+
+/* 诊断列表折叠后的「另有 N 条」行 + 自由文本提示 */
+.cardlore_diag_more {
+    list-style: none;
+    margin-left: -1.1em;
+    opacity: 0.75;
+    font-style: italic;
+}
+
+.cardlore_diag_hint {
+    margin-top: 6px;
+    font-size: 0.92em;
+    opacity: 0.85;
+}
+
 /* AI 适配设置区 */
 .cardlore_ai_settings {
     border: 1px solid rgba(128, 128, 128, 0.2);

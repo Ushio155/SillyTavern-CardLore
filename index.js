@@ -17,6 +17,8 @@ import { buildCard, buildBook } from './src/builder.js';
 import { applyToST, downloadJson } from './src/writer.js';
 import { readSourceFile, isSupportedSourceFile, MAX_SOURCE_FILE_SIZE } from './src/filetext.js';
 import { buildOutputText, collectMissingLines, isFidelityAlarm } from './src/fidelity.js';
+import { classifyInputBudget, SOFT_INPUT_CHARS } from './src/budget.js';
+import { groupDiagnostics, PREVIEW_GROUP_LIMIT } from './src/diagnostics.js';
 import {
     DEFAULT_AI_PROMPT,
     DEFAULT_AI_PROMPT_VERSION,
@@ -168,6 +170,8 @@ const SAMPLE_TEXT = `【角色卡】
 let lastResult = null;
 /** 应用按钮防误触：arm 状态 */
 let applyArmed = false;
+/** 「素材偏大」时的二次确认（与 applyArmed 同一套交互习惯：再点一次才真的发请求） */
+let aiBudgetArmed = false;
 /** 「导入素材」已添加的文件（含抽取文本，与输入框文本合并参与解析/AI 适配） */
 let materials = [];
 /** 素材数量上限 */
@@ -340,6 +344,7 @@ function openPopup() {
                         <div id="cardlore_expand" class="menu_button cardlore_expand" title="展开全屏编辑" data-i18n="[title]展开全屏编辑"><i class="fa-solid fa-expand"></i>&nbsp;展开</div>
                     </div>
                     <div id="cardlore_materials" class="cardlore_materials" style="display:none;"></div>
+                    <div id="cardlore_budget" class="cardlore_budget" style="display:none;"></div>
                     <div class="cardlore_toolbar">
                         <div id="cardlore_ai" class="menu_button"><i class="fa-solid fa-robot"></i>&nbsp;AI 适配</div>
                         <div id="cardlore_parse" class="menu_button">解析预览</div>
@@ -405,17 +410,19 @@ function openPopup() {
     });
     $('#cardlore_load_sample').on('click', () => {
         $('#cardlore_input').val(SAMPLE_TEXT);
+        refreshBudgetHint();
         setStatus('已载入示例文本，点击「解析预览」。', 'info');
     });
     $('#cardlore_import_material').on('click', openImportPopup);
+    // 体量提示：粘贴/编辑/加素材后立刻告诉用户「这段素材一次适配装不装得下」
+    $('#cardlore_input').on('input', scheduleBudgetHint);
     // 已添加素材 chips：点 × 移除
     $('#cardlore_materials').on('click', '.cardlore_material_rm', function () {
         const i = Number($(this).attr('data-i'));
         if (!Number.isInteger(i) || i < 0 || i >= materials.length) return;
         materials.splice(i, 1);
         reRenderMaterials();
-        setStatus(materials.length ? `已移除素材，剩余 ${materials.length} 个。` : '已移除素材。', 'info');
-    });
+        setStatus(materials.length ? `已移除素材，剩余 ${materials.length} 个。` : '已移除素材。', 'info');    });
     // 「AI 适配」是**双态按钮**：空闲 = 开始适配，进行中 = 取消。
     // 为什么不另加一个「取消」按钮：≤640px 的工具栏是按**5 个按钮**硬编码 order/flex 的
     // 三等宽两行布局（第一行 AI适配/解析预览/清空预览，第二行 导出JSON/应用），
@@ -445,6 +452,7 @@ function openPopup() {
     const closeExpandEditor = () => {
         $('#cardlore_input').val($expandInput.val());
         $expandOverlay.hide();
+        refreshBudgetHint();
     };
     $('#cardlore_expand').on('click', openExpandEditor);
     $('#cardlore_expand_close').on('click', closeExpandEditor);
@@ -453,7 +461,7 @@ function openPopup() {
         onParse();
         closeExpandEditor(); // 解析完自动收起，回到弹窗查看预览
     });
-    $expandInput.on('input', () => $('#cardlore_input').val($expandInput.val()));
+    $expandInput.on('input', () => { $('#cardlore_input').val($expandInput.val()); scheduleBudgetHint(); });
     $(document).on('keydown.cardloreExpand', e => {
         if (e.key === 'Escape' && $expandOverlay.is(':visible')) closeExpandEditor();
     });
@@ -507,6 +515,7 @@ function reRenderMaterials() {
     if (!$wrap.length) return;
     if (!materials.length) {
         $wrap.hide().empty();
+        refreshBudgetHint();
         return;
     }
     $wrap.empty();
@@ -515,6 +524,7 @@ function reRenderMaterials() {
         $wrap.append($chip);
     });
     $wrap.show();
+    refreshBudgetHint();
 }
 
 /** 打开「导入素材」弹窗 */
@@ -813,6 +823,33 @@ function combinedInputText() {
     return parts.join('\n\n');
 }
 
+/* ---------------- 输入体量提示（常驻输入框下方） ---------------- */
+
+/**
+ * 刷新「这段素材一次适配装不装得下」的提示。
+ * 只在超出软阈值时显示：正常大小的素材不该被一条提示占着版面。
+ */
+function refreshBudgetHint() {
+    const $el = $('#cardlore_budget');
+    if (!$el.length) return;
+    const b = classifyInputBudget(combinedInputText());
+    if (b.level === 'ok') {
+        $el.hide().text('').attr('class', 'cardlore_budget');
+        return;
+    }
+    const head = b.level === 'block' ? '素材过大，无法一次适配' : '素材偏大，可能被截断';
+    $el.attr('class', `cardlore_budget cardlore_budget_${b.level}`)
+        .text(`${head}：${b.chars} 字（约 ${b.tokens} tokens）· 单次上限约 ${SOFT_INPUT_CHARS} 字 · 建议分 ${b.chunks} 段，每段单独适配`)
+        .show();
+}
+
+/** 防抖版：几十万字时每次按键都数一遍没有必要（展开全屏编辑时尤其明显） */
+let budgetHintTimer = null;
+function scheduleBudgetHint() {
+    clearTimeout(budgetHintTimer);
+    budgetHintTimer = setTimeout(refreshBudgetHint, 250);
+}
+
 /* ---------------- AI 适配的超时与取消 ---------------- */
 
 /**
@@ -851,7 +888,7 @@ function isAbortError(err) {
 
 function describeAbortError(err, timeoutMs = AI_REQUEST_TIMEOUT_MS) {
     return err?.name === 'TimeoutError' || /请求超时/.test(String(err?.message ?? ''))
-        ? `AI 请求超时（超过 ${Math.round(timeoutMs / 1000)} 秒没有响应），已中止。可以重试，或换一个更快的模型。`
+        ? `AI 请求超时（超过 ${Math.round(timeoutMs / 1000)} 秒没有响应），已中止。可以重试，或换一个更快的模型；素材超过约 ${SOFT_INPUT_CHARS} 字时请先分段——大素材最容易超时。`
         : '已取消本次 AI 适配。';
 }
 
@@ -889,6 +926,24 @@ function onAiConvert() {
         setStatus('请先粘贴原始文本或添加素材文件，再点「AI 适配」。', 'warn');
         return;
     }
+
+    // 体量闸门：先按字数判断这一次适配**有没有可能成功**，再谈配置。
+    // 输出预算被写死 8192 tokens、提示词又要求原文逐字落位 ⇒ 超过约 1.2 万字的素材
+    // 只会被截断，再乘 3 次重试 × 180 s 超时就是几分钟的"无响应"（用户实测把整本小说粘进来）。
+    const budget = classifyInputBudget(text);
+    if (budget.level === 'block') {
+        setStatus(budget.message, 'error');
+        toastr.error(`素材 ${budget.chars} 字，超出单次上限，请分段后再适配`, 'CardLore AI');
+        return;
+    }
+    if (budget.level === 'warn' && !aiBudgetArmed) {
+        aiBudgetArmed = true;
+        setStatus(`${budget.message}如仍要继续，请再点一次「AI 适配」确认。`, 'warn');
+        setTimeout(() => { aiBudgetArmed = false; }, 8000);
+        return;
+    }
+    aiBudgetArmed = false;
+
     const ai = extension_settings[MODULE_NAME].ai;
     const useSt = ai.apiMode !== 'custom';
     let st = null;
@@ -912,12 +967,32 @@ function onAiConvert() {
     (async () => {
         aiAbort = new AbortController();
         const signal = aiAbort.signal;
+        // 进度可观测：界面只写"正在整理…"等于黑箱 —— 用户既不知道还要等多久，也分不清是卡死还是在跑。
+        // 这里每秒刷一次状态栏：第几次尝试 / 是否在续写 / 已收多少字 / 已用多久。
+        const startedAt = Date.now();
+        const baseLabel = useSt
+            ? `AI 正在整理文本（ST「API 连接」· ${st.model}）…（可点「取消」中断）`
+            : 'AI 正在整理文本…（可点「取消」中断）';
+        let progress = { attempt: 0, chars: 0, phase: 'attempt' };
+        const renderProgress = () => {
+            const sec = Math.max(0, Math.round((Date.now() - startedAt) / 1000));
+            const bits = [];
+            if (progress.attempt) bits.push(`第 ${progress.attempt}/${MAX_AI_ATTEMPTS} 次尝试`);
+            if (progress.phase === 'continue') bits.push('正在续写');
+            if (progress.chars) bits.push(`已收 ${progress.chars} 字`);
+            bits.push(`已用 ${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0')}`);
+            setStatus(`${baseLabel}｜${bits.join(' · ')}`, 'info');
+        };
+        let progressTimer = null;
         try {
-            setBusy(true, useSt
-                ? `AI 正在整理文本（ST「API 连接」· ${st.model}）…（可点「取消」中断）`
-                : 'AI 正在整理文本…（可点「取消」中断）');
+            setBusy(true, baseLabel);
+            progressTimer = setInterval(renderProgress, 1000);
+            renderProgress();
             const mergedCount = materials.length;
-            const res = await aiConvert(text, ai, useSt, signal);
+            const res = await aiConvert(text, ai, useSt, signal, info => {
+                progress = { ...progress, ...info };
+                renderProgress();
+            });
             // 结构守卫没过 = 模型没在转换（跑偏/照素材模板作答/吐素材碎片）。
             // 这时**绝不能**写回输入框：输入框里的原文是用户手上唯一的一份素材，写回会把它覆盖掉，
             // 还会顺手清空素材文件列表（应用后无法复原），而写进去的东西本身不可用。保留原文，让用户直接重试。
@@ -928,6 +1003,7 @@ function onAiConvert() {
                 return;
             }
             $('#cardlore_input').val(res.text);
+            refreshBudgetHint();
             // 素材内容已并入整理结果（写回输入框），清空素材列表防止再次合并造成重复
             if (mergedCount) {
                 materials = [];
@@ -959,6 +1035,7 @@ function onAiConvert() {
             setStatus(`AI 适配失败：${err.message || err}${tip}`, 'error');
             toastr.error(String(err.message || err), 'CardLore AI');
         } finally {
+            clearInterval(progressTimer);
             aiAbort = null;
             setBusy(false);
         }
@@ -980,9 +1057,11 @@ function onAiConvert() {
  * @param {object} ai CardLore AI 设置
  * @param {boolean} useSt true = 通过 ST「API 连接」发送；false = 直连自定义 OpenAI 兼容接口
  * @param {AbortSignal?} signal 整轮中断信号（用户点「取消」）；单次请求的超时在两条通道里各自叠加
+ * @param {(info: {attempt?: number, chars?: number, phase?: 'attempt'|'received'|'continue'}) => void} [onProgress]
+ *        进度回调（只用于更新状态栏，不参与任何判断）
  * @returns {Promise<{text: string, guardPassed: boolean, lowRetention: boolean, retention: number, repaired: boolean, continued: boolean, nameFixed: ?{from: string, to: string}, nameWarning: string}>}
  */
-async function aiConvert(rawText, ai, useSt, signal = null) {
+async function aiConvert(rawText, ai, useSt, signal = null, onProgress = () => { }) {
     const promptText = ai.prompt || DEFAULT_AI_PROMPT;
     const send = (msgs) => (useSt ? aiConvertViaSt(msgs, signal) : aiConvertDirect(msgs, ai, signal));
 
@@ -997,7 +1076,9 @@ async function aiConvert(rawText, ai, useSt, signal = null) {
         const sys = attempt === 1
             ? promptText
             : `${promptText}\n\n${text.trim() ? REPAIR_SYSTEM_SUFFIX : EMPTY_OUTPUT_SUFFIX}`;
+        onProgress({ phase: 'attempt', attempt });
         const res = await send(buildAiMessages(sys, rawText));
+        onProgress({ phase: 'received', attempt, chars: res.content.length });
         if (res.content.trim()) {
             const before = text;
             text = pickBetterOutput(text, res.content, rawText);
@@ -1021,6 +1102,7 @@ async function aiConvert(rawText, ai, useSt, signal = null) {
     // 拼接本身还要过 acceptContinuation（续写内容会把结构写坏就丢弃）。
     if (isConversionOutput(text) && (looksTruncated(text) || truncatedSignal)) {
         console.warn('[CardLore] AI 输出疑似被截断，尝试续写');
+        onProgress({ phase: 'continue' });
         try {
             const msgs = [
                 ...buildAiMessages(promptText, rawText),
@@ -1320,11 +1402,18 @@ function renderPreview(aiNote = '') {
             <table class="cardlore_table"><thead><tr><th>关键词</th><th>内容</th><th>参数</th></tr></thead><tbody>${rows}</tbody></table>`;
     };
 
-    const errorsHtml = errors.length
-        ? `<div class="cardlore_block cardlore_block_error"><b>✖ 错误（${errors.length}）— 修复后再应用：</b><ul>${errors.map(e => `<li>${escapeHtml(e)}</li>`).join('')}</ul></div>`
+    // 诊断列表按「模板」折叠：整本小说这种自由文本会为每一行产生一条「无法归属」告警
+    // （50 万字约 2.4 万条），全量渲染成 <li> 就是几万个 DOM 节点 —— 解析本身只要 7 ms，卡死的是这里。
+    const errView = groupDiagnostics(errors, PREVIEW_GROUP_LIMIT);
+    const warnView = groupDiagnostics(warnings, PREVIEW_GROUP_LIMIT);
+    const diagList = (view) => view.groups
+        .map(g => `<li>${escapeHtml(g.text)}${g.count > 1 ? ` <b>×${g.count}</b>` : ''}</li>`)
+        .join('') + (view.hidden ? `<li class="cardlore_diag_more">…另有 ${view.hidden} 条同类提示，已折叠（完整清单见控制台）</li>` : '');
+    const errorsHtml = errView.total
+        ? `<div class="cardlore_block cardlore_block_error"><b>✖ 错误（${errView.total}）— 修复后再应用：</b><ul>${diagList(errView)}</ul></div>`
         : '<div class="cardlore_block cardlore_block_ok">✅ 校验通过，可应用</div>';
-    const warningsHtml = warnings.length
-        ? `<div class="cardlore_block cardlore_block_warn"><b>⚠ 警告（${warnings.length}）：</b><ul>${warnings.map(w => `<li>${escapeHtml(w)}</li>`).join('')}</ul></div>`
+    const warningsHtml = warnView.total
+        ? `<div class="cardlore_block cardlore_block_warn"><b>⚠ 警告（${warnView.total}）：</b><ul>${diagList(warnView)}</ul>${warnView.total > 200 ? '<div class="cardlore_diag_hint">文本里有大量行没有归属，像是小说/散文这类自由文本：建议先按章节分段，或先用「AI 适配」整理成固定字段结构。</div>' : ''}</div>`
         : '';
 
     $('#cardlore_preview').html(`
