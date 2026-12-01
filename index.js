@@ -39,11 +39,14 @@ import {
 } from './src/worldbook.js';
 // index.js 在 .../public/scripts/extensions/third-party/<插件>/ 下：三级上溯到 public/scripts（与上面的 openai.js 同级）
 import { loadWorldInfo, updateWorldInfoList, world_names } from '../../../world-info.js';
+import { splitIntoChunks, mergeChunkAsts, MAX_CHUNKS, CHUNK_TARGET_CHARS } from './src/chunker.js';
 import {
     DEFAULT_AI_PROMPT,
     DEFAULT_AI_PROMPT_VERSION,
     buildAiMessages,
     isConversionOutput,
+    isChunkOutput,
+    extractMaterialTitle,
     pickBetterOutput,
     looksTruncated,
     acceptContinuation,
@@ -540,6 +543,9 @@ function openPopup() {
     $('#cardlore_apply').on('click', onApply);
     $('#cardlore_export').on('click', onExport);
     $('#cardlore_clear').on('click', onClearPreview);
+    // 体量提示条里的「分块转换」链接是**每次刷新提示时重建**的，所以必须用委托绑定：
+    // 直接 `.on('click')` 在元素上，提示一刷新（改一个字就会）就失效了
+    $('#cardlore_budget').on('click', '#cardlore_budget_chunk', onAiChunked);
     renderAiButton();   // 以脚本为准复位双态按钮（静态 HTML 里也是空闲态，这里只是保证一致）
 
     // ---- 世界书补充（把素材追加进已有世界书；完全不碰「创建角色卡」那条路径） ----
@@ -1002,6 +1008,12 @@ function combinedInputText() {
 /**
  * 刷新「这段素材一次适配装不装得下」的提示。
  * 只在超出软阈值时显示：正常大小的素材不该被一条提示占着版面。
+ *
+ * 超阈值时这里还挂「分块转换」的入口（一个普通链接，不是 `.menu_button` ——
+ * 工具栏是按 5 个按钮硬编码 ≤640 布局的，红线 4）。为什么放在提示条里：
+ * 用户看到"素材太大"的**同一屏**就应该能直接解决，而不是去找设置面板。
+ * 链接上**不算段数**：算段数要把整份素材切一遍，而这个函数挂在每次按键的防抖上，
+ * 几十万字的素材会白卡一下；真实段数在点击那一刻算、并且立刻告诉用户。
  */
 function refreshBudgetHint() {
     const $el = $('#cardlore_budget');
@@ -1011,12 +1023,17 @@ function refreshBudgetHint() {
     if (!$el.length) return;
     const b = classifyInputBudget(text);
     if (b.level === 'ok') {
-        $el.hide().text('').attr('class', 'cardlore_budget');
+        $el.hide().html('');
         return;
     }
     const head = b.level === 'block' ? '素材过大，无法一次适配' : '素材偏大，可能被截断';
+    const link = `<a id="cardlore_budget_chunk" class="cardlore_budget_link" href="javascript:void(0)" title="把素材按标题/段落切成 ≤${CHUNK_TARGET_CHARS} 字的段，逐段转换后用本地规则合并成同一张卡（可取消、已完成的段会保留）">→ 分块转换（自动分段，再合并成一张卡）</a>`;
+    // 提示里给两件事：一段材料到底多大，以及两条出路（下面的链接是自动那条）。
+    // 刻意不在这里报"建议分几段"：把它写进一行提示会和「分块转换」实际切的段数对不上
+    // （手动分段的上限是 12000 字，而分块转换按 6000 字一段切以获得输出余量），
+    // 同一行里出现两个段数只会让人怀疑哪个是真的 —— 真实段数在点击那一刻算好再说。
     $el.attr('class', `cardlore_budget cardlore_budget_${b.level}`)
-        .text(`${head}：${b.chars} 字（约 ${b.tokens} tokens）· 单次上限约 ${SOFT_INPUT_CHARS} 字 · 建议分 ${b.chunks} 段，每段单独适配`)
+        .html(`${escapeHtml(`${head}：${b.chars} 字（约 ${b.tokens} tokens）· 单次上限约 ${SOFT_INPUT_CHARS} 字`)}${link}`)
         .show();
 }
 
@@ -1097,6 +1114,33 @@ function onCancelBusy() {
     aiAbort.abort(new DOMException('用户取消', 'AbortError'));
 }
 
+/**
+ * 解析这次要用哪条通道与参数。`onAiConvert` 与「分块转换」共用一份判断，
+ * 免得两条路径对"接口没配好"给出两种不同说法。
+ * @returns {{ai: object, useSt: boolean, st: ?object}|null} null = 已经给用户写了原因
+ */
+function resolveAiTarget() {
+    const ai = extension_settings[MODULE_NAME].ai;
+    const useSt = ai.apiMode !== 'custom';
+    if (useSt) {
+        const st = stConnectionInfo();
+        if (!st.ok) {
+            setStatus('没读到 ST「API 连接」的模型：请先在 ST 顶部「API 连接」里选好来源与模型，或展开「AI 接口设置」切到「自定义接口」。', 'error');
+            return null;
+        }
+        return { ai, useSt, st };
+    }
+    if (!ai.apiUrl) {
+        setStatus('请先配置 AI 接口地址（展开「AI 接口设置」填写并保存）。', 'error');
+        return null;
+    }
+    if (!ai.model) {
+        setStatus('请先填写模型名称（如 gpt-5.4-nano）。', 'error');
+        return null;
+    }
+    return { ai, useSt, st: null };
+}
+
 function onAiConvert() {
     const text = combinedInputText();
     if (!text.trim()) {
@@ -1107,39 +1151,24 @@ function onAiConvert() {
     // 体量闸门：先按字数判断这一次适配**有没有可能成功**，再谈配置。
     // 输出预算被写死 8192 tokens、提示词又要求原文逐字落位 ⇒ 超过约 1.2 万字的素材
     // 只会被截断，再乘 3 次重试 × 180 s 超时就是几分钟的"无响应"（用户实测把整本小说粘进来）。
+    // 闸门仍然只拦"单次整卡转换"这一条路：超限时输入框下方的提示条里有「分块转换」入口。
     const budget = classifyInputBudget(text);
     if (budget.level === 'block') {
-        setStatus(budget.message, 'error');
-        toastr.error(`素材 ${budget.chars} 字，超出单次上限，请分段后再适配`, 'CardLore AI');
+        setStatus(`${budget.message}（或点输入框下方的「分块转换」：自动分段、逐段转换，最后合并成一张卡）`, 'error');
+        toastr.error(`素材 ${budget.chars} 字，超出单次上限：可分段后再适配，或点下方「分块转换」`, 'CardLore AI');
         return;
     }
     if (budget.level === 'warn' && !aiBudgetArmed) {
         aiBudgetArmed = true;
-        setStatus(`${budget.message}如仍要继续，请再点一次「AI 适配」确认。`, 'warn');
+        setStatus(`${budget.message}（或点下方「分块转换」自动分段）如仍要继续，请再点一次「AI 适配」确认。`, 'warn');
         setTimeout(() => { aiBudgetArmed = false; }, 8000);
         return;
     }
     aiBudgetArmed = false;
 
-    const ai = extension_settings[MODULE_NAME].ai;
-    const useSt = ai.apiMode !== 'custom';
-    let st = null;
-    if (useSt) {
-        st = stConnectionInfo();
-        if (!st.ok) {
-            setStatus('没读到 ST「API 连接」的模型：请先在 ST 顶部「API 连接」里选好来源与模型，或展开「AI 接口设置」切到「自定义接口」。', 'error');
-            return;
-        }
-    } else {
-        if (!ai.apiUrl) {
-            setStatus('请先配置 AI 接口地址（展开「AI 接口设置」填写并保存）。', 'error');
-            return;
-        }
-        if (!ai.model) {
-            setStatus('请先填写模型名称（如 gpt-5.4-nano）。', 'error');
-            return;
-        }
-    }
+    const target = resolveAiTarget();
+    if (!target) return;
+    const { ai, useSt, st } = target;
 
     (async () => {
         aiAbort = new AbortController();
@@ -1232,20 +1261,29 @@ function onAiConvert() {
  *       ⑤ 多次结果取「字段命中 → 素材保留率」更优的一份
  *       ⑥ 名称守卫：素材有显式卡名/作品名时，把被模型写成用户角色名的「名称」校正回来
  *       ⑦ 守卫仍没通过时**不写回输入框**（见 onAiConvert），原文与素材列表都保持原样
+ *
+ * `opts.chunk` 打开"单段模式"（分块转换的每一段）：消息里追加「你只负责第 k/N 段」，
+ * 判定用更宽的 `isChunkOutput`（一段素材可能整段不涉及这个角色，输出天然只有条目）。
+ * 忠实度守卫只在它**确实产出整卡**时才判 —— 只有条目时没有可比对的结构，硬判只会白重试。
  * @param {string} rawText 原始文本
  * @param {object} ai CardLore AI 设置
  * @param {boolean} useSt true = 通过 ST「API 连接」发送；false = 直连自定义 OpenAI 兼容接口
  * @param {AbortSignal?} signal 整轮中断信号（用户点「取消」）；单次请求的超时在两条通道里各自叠加
  * @param {(info: {attempt?: number, chars?: number, phase?: 'attempt'|'received'|'continue'}) => void} [onProgress]
  *        进度回调（只用于更新状态栏，不参与任何判断）
+ * @param {{chunk?: {index: number, total: number, outline?: string}}} [opts]
  * @returns {Promise<{text: string, guardPassed: boolean, lowRetention: boolean, retention: number, repaired: boolean, continued: boolean, nameFixed: ?{from: string, to: string}, nameWarning: string}>}
  */
-async function aiConvert(rawText, ai, useSt, signal = null, onProgress = () => { }) {
+async function aiConvert(rawText, ai, useSt, signal = null, onProgress = () => { }, opts = {}) {
     const promptText = ai.prompt || DEFAULT_AI_PROMPT;
     const send = (msgs) => (useSt ? aiConvertViaSt(msgs, signal) : aiConvertDirect(msgs, ai, signal));
-    // 两个可选开关都只作用于本次请求：精简卡面 = system 层追加条款；风格样例 = user 层一段语体参考。
-    // 它们都不改 `ai.prompt` 本体 —— 否则「重置默认提示词」会被这两个开关污染。
-    const msgOpts = { leanCard: Boolean(ai.leanCard), styleSample: ai.styleSample || '' };
+    // 可选开关都只作用于本次请求：精简卡面 = system 层追加条款；风格样例 = user 层一段语体参考；
+    // chunk = user 层一段分段说明。它们都不改 `ai.prompt` 本体 —— 否则「重置默认提示词」会被污染。
+    const msgOpts = { leanCard: Boolean(ai.leanCard), styleSample: ai.styleSample || '', chunk: opts.chunk || null };
+    const chunked = Boolean(opts.chunk);
+    const accept = chunked ? isChunkOutput : isConversionOutput;
+    // 忠实度只在"输出确实是整卡结构"时判：只有条目的那段没有可比对的结构
+    const faithful = (t) => ((!chunked || isConversionOutput(t)) ? isFaithfulConversion(rawText, t) : true);
 
     let text = '';
     let truncatedSignal = false;
@@ -1266,13 +1304,13 @@ async function aiConvert(rawText, ai, useSt, signal = null, onProgress = () => {
             text = pickBetterOutput(text, res.content, rawText);
             if (text !== before || !before.trim()) truncatedSignal = Boolean(res.truncated);
         }
-        const ok = isConversionOutput(text) && isFaithfulConversion(rawText, text);
+        const ok = accept(text) && faithful(text);
         if (ok) {
             repaired = attempt > 1;
             break;
         }
         if (attempt < MAX_AI_ATTEMPTS) {
-            const why = !isConversionOutput(text)
+            const why = !accept(text)
                 ? `结构不合格式（${text.length} 字）`
                 : `与素材重合度过低（${(retentionRatio(rawText, text) * 100).toFixed(0)}% < ${MIN_RETENTION * 100}%）`;
             console.warn(`[CardLore] 第 ${attempt} 次输出${why}，追加修正层重试`);
@@ -1282,7 +1320,9 @@ async function aiConvert(rawText, ai, useSt, signal = null, onProgress = () => {
     // 守卫二：末尾被截断 → 续写一次并拼接
     // 只在"已经是一份合格转换结果"时续写：结构本来就不对时再接一段，只会把素材碎片越粘越多。
     // 拼接本身还要过 acceptContinuation（续写内容会把结构写坏就丢弃）。
-    if (isConversionOutput(text) && (looksTruncated(text) || truncatedSignal)) {
+    // 注意：只有条目的单段输出过不了 acceptContinuation 的整卡检查 ⇒ 这种段不会续写
+    // （它的输出本来就比换算后的预算短，真被截断时下一段会重新带上它，见 README 的分块限制）。
+    if (accept(text) && (looksTruncated(text) || truncatedSignal)) {
         console.warn('[CardLore] AI 输出疑似被截断，尝试续写');
         onProgress({ phase: 'continue' });
         try {
@@ -1324,9 +1364,9 @@ async function aiConvert(rawText, ai, useSt, signal = null, onProgress = () => {
     const retention = retentionRatio(rawText, text);
     return {
         text,
-        guardPassed: isConversionOutput(text),
+        guardPassed: accept(text),
         retention,
-        lowRetention: retention < MIN_RETENTION,
+        lowRetention: retention < MIN_RETENTION && (!chunked || isConversionOutput(text)),
         // 语气漂移：**只提示**（进状态栏的 notes），不参与重试、不进 collectErrors（红线 17）
         tone: toneDriftReport(rawText, text),
         repaired,
@@ -1334,6 +1374,191 @@ async function aiConvert(rawText, ai, useSt, signal = null, onProgress = () => {
         nameFixed,
         nameWarning,
     };
+}
+
+/* ---------------- 分块转换：长素材 → 一整张卡 ---------------- */
+
+/**
+ * 为什么需要这条管线：整卡转换的输出与输入近似 1:1，而输出预算被 ST 写死 8192 tokens
+ * ⇒ 超过约 1.2 万字的素材注定被截断（`src/budget.js` 里有完整推导）。之前只有「世界书补充」
+ * 能处理大素材，但它的产物是**世界书条目**，不是角色卡。想"把长设定集转成一整张卡"的人没有路。
+ * 这条路 = 按结构切段 → 每段用同一个转换提示词跑 → 本地合并回一份插件格式文本，
+ * 于是下游（解析预览 / 应用 / 导出）一个字都不用改。
+ */
+
+/** 断点缓存：同一份素材（且提示词/开关/模型都没变）再点一次，会跳过已经完成的段 */
+let chunkRun = { key: '', done: new Map() };
+/** 段数较多时的二次确认（与「AI 适配」的体量确认同一个模式，不引入 confirm 弹窗） */
+let chunkArmed = 0;
+
+/**
+ * 断点缓存的键：素材 + 一切会影响模型输出的设置。
+ * 少任何一项都会出现"改了提示词/勾了精简卡面，结果还在复用上一轮的段"这种鬼现象。
+ * 用首尾 48 字而不是算哈希：用户在输入框里编辑时长度或首尾必然有一个变，成本却是 O(1)。
+ * @param {string} text 素材全文
+ * @param {object} ai CardLore AI 设置
+ * @returns {string}
+ */
+function chunkCacheKey(text, ai) {
+    const prompt = String(ai.prompt || DEFAULT_AI_PROMPT);
+    const style = String(ai.styleSample || '');
+    return [
+        text.length, text.slice(0, 48), text.slice(-48),
+        prompt.length, prompt.slice(0, 32), style.length, style.slice(0, 24),
+        ai.leanCard ? '1' : '0', ai.apiMode || '', ai.model || '',
+    ].join('\u0001');
+}
+
+/**
+ * 「分块转换」入口（输入框下方提示条里的链接）。
+ * 这一段只做"该不该跑 / 要不要再确认一次"，真正的执行在 runChunkedConvert。
+ */
+function onAiChunked() {
+    if (uiBusy) return;
+    const text = combinedInputText();
+    if (!text.trim()) {
+        setStatus('请先粘贴原始文本或添加素材文件，再点「分块转换」。', 'warn');
+        return;
+    }
+    const plan = splitIntoChunks(text);
+    if (plan.structured) {
+        setStatus('素材看起来已经是插件格式（含【角色卡】/【世界书】/「条目：」）：直接用「解析预览」或「AI 适配」即可 —— 分块会把区块头与条目头切散。', 'warn');
+        return;
+    }
+    if (!plan.chunks.length) {
+        setStatus('素材是空的。', 'warn');
+        return;
+    }
+    if (plan.total < 2) {
+        setStatus(`素材 ${text.length} 字，一段就装得下，不需要分块：已改用普通「AI 适配」。`, 'info');
+        onAiConvert();
+        return;
+    }
+    if (plan.total > MAX_CHUNKS) {
+        setStatus(`需要切成 ${plan.total} 段，超过上限 ${MAX_CHUNKS} 段：这么大的素材请用「世界书补充」按章节分段抽取（它的输出是条目，体量与素材长度无关）。`, 'error');
+        return;
+    }
+    const target = resolveAiTarget();
+    if (!target) return;
+    const key = chunkCacheKey(text, target.ai);
+    const resume = chunkRun.key === key ? chunkRun.done.size : 0;
+    // 6 段以上意味着至少 6 次请求、可能十几分钟：明确说清代价并要一次确认
+    if (plan.total >= 6 && chunkArmed !== plan.total) {
+        chunkArmed = plan.total;
+        setStatus(`「分块转换」要发 ${plan.total} 次请求（每段 ≤${CHUNK_TARGET_CHARS} 字；单段最多 ${MAX_AI_ATTEMPTS} 次尝试、每次最多 ${Math.round(AI_REQUEST_TIMEOUT_MS / 1000)} 秒）。中途可点「取消」，已完成的段会保留${resume ? `（其中 ${resume} 段已完成）` : ''}。再点一次确认开始。`, 'warn');
+        setTimeout(() => { if (chunkArmed === plan.total) chunkArmed = 0; }, 10000);
+        return;
+    }
+    chunkArmed = 0;
+    runChunkedConvert(text, plan, target);
+}
+
+/**
+ * 逐段转换 → 合并 → 写回输入框。
+ *
+ * 三条行为红线：
+ *  1) **失败/取消都不动输入框**：输入框里那份素材是用户唯一的一份（与单次适配同一个原则），
+ *     已经完成的段留在断点缓存里，再点一次从断点继续。
+ *  2) 段级失败要说清是**第几段**：只说"失败"的话，用户在 20 分钟的实验后无从下手。
+ *  3) 合并结果仍要过名称守卫与解析预览（保真自检、字段校验都在那边）。
+ * @param {string} text 素材全文
+ * @param {{chunks: object[], total: number, outline: string}} plan src/chunker.js 的切块结果
+ * @param {{ai: object, useSt: boolean, st: ?object}} target resolveAiTarget() 的结果
+ */
+function runChunkedConvert(text, plan, { ai, useSt, st }) {
+    (async () => {
+        aiAbort = new AbortController();
+        const signal = aiAbort.signal;
+        const key = chunkCacheKey(text, ai);
+        if (chunkRun.key !== key) chunkRun = { key, done: new Map() };
+        const done = chunkRun.done;
+        const firstUndone = () => (plan.chunks.find(c => !done.has(c.index))?.index ?? plan.total);
+        const startedAt = Date.now();
+        const baseLabel = useSt
+            ? `分块转换（ST「API 连接」· ${st.model}）…（可点「取消」中断）`
+            : '分块转换…（可点「取消」中断）';
+        let progress = { chunk: firstUndone(), attempt: 0, chars: 0, phase: 'chunk' };
+        const renderProgress = () => {
+            const sec = Math.max(0, Math.round((Date.now() - startedAt) / 1000));
+            const bits = [`第 ${progress.chunk}/${plan.total} 段`];
+            if (done.size) bits.push(`已完成 ${done.size} 段`);
+            if (progress.attempt) bits.push(`第 ${progress.attempt}/${MAX_AI_ATTEMPTS} 次尝试`);
+            if (progress.phase === 'continue') bits.push('正在续写');
+            if (progress.chars) bits.push(`本段已收 ${progress.chars} 字`);
+            bits.push(`已用 ${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0')}`);
+            setStatus(`${baseLabel}｜${bits.join(' · ')}`, 'info');
+        };
+        let progressTimer = null;
+        try {
+            setBusy(true, baseLabel);
+            progressTimer = setInterval(renderProgress, 1000);
+            renderProgress();
+            for (const chunk of plan.chunks) {
+                if (done.has(chunk.index)) continue;
+                progress = { chunk: chunk.index, attempt: 0, chars: 0, phase: 'chunk' };
+                renderProgress();
+                const res = await aiConvert(chunk.text, ai, useSt, signal, info => {
+                    progress = { ...progress, ...info, chunk: chunk.index };
+                    renderProgress();
+                }, { chunk: { index: chunk.index, total: plan.total, outline: plan.outline } });
+                if (!res.guardPassed) {
+                    console.warn(`[CardLore] 第 ${chunk.index}/${plan.total} 段的输出未通过结构守卫 >>>`, res.text);
+                    const err = new Error(`第 ${chunk.index}/${plan.total} 段的结果没有落在固定字段结构内（${res.text.length} 字）`);
+                    err.chunkFailure = { index: chunk.index };
+                    throw err;
+                }
+                done.set(chunk.index, res.text);
+            }
+
+            const parts = [...done.entries()]
+                .sort((a, b) => a[0] - b[0])
+                .map(([index, t]) => ({ index, ast: parse(t) }));
+            // 名称归属用**整份素材**的标题（每段各自的预扫描会给出彼此不同的猜测）
+            const title = extractMaterialTitle(text);
+            const merged = mergeChunkAsts(parts, { title: title.strong ? title.name : '' });
+            if (!merged.text.trim()) throw new Error('合并后是空的：各段都没有产出可用内容');
+            const fix = fixOutputName(merged.text, text);
+            const finalText = fix.changed ? fix.text : merged.text;
+
+            $('#cardlore_input').val(finalText);
+            refreshBudgetHint();
+            const mergedCount = materials.length;
+            if (mergedCount) { materials = []; reRenderMaterials(); }
+
+            const notes = [...merged.notes];
+            if (merged.nameSource) notes.push(`「名称」来源：${merged.nameSource}`);
+            if (fix.changed) notes.push(`「名称」已按素材卡名校正为「${fix.expected}」`);
+            else if (fix.weakOnly) notes.push(`素材里出现过作品名「${fix.expected}」，但「名称」写成了「${fix.before}」，请核对`);
+            const tone = toneDriftReport(text, finalText);
+            if (tone?.note) notes.push(tone.note);
+            const via = useSt ? `经由 ST「API 连接」· ${st.model}` : `自定义接口 · ${ai.model}`;
+            const mergeInfo = mergedCount ? `，已并入 ${mergedCount} 个素材文件并清空素材列表` : '';
+            lastAiNote = `分块转换完成（${via}；${text.length} 字 → ${plan.total} 段 → ${merged.stats.entries} 条世界书条目${mergeInfo}）${notes.length ? `（${notes.join('；')}）` : ''}。`;
+            setStatus(lastAiNote, 'info');
+            chunkRun = { key: '', done: new Map() };   // 成功了就不需要断点
+            onParse();
+        } catch (err) {
+            if (isAbortError(err)) {
+                console.warn('[CardLore] 分块转换被中断', err);
+                setStatus(`已取消分块转换${done.size ? `：已完成 ${done.size}/${plan.total} 段并保留，再点「分块转换」会从第 ${firstUndone()} 段继续` : '，没有产生任何结果'}。`, 'warn');
+                return;
+            }
+            const idx = err?.chunkFailure?.index;
+            if (idx) {
+                setStatus(`分块转换在第 ${idx}/${plan.total} 段失败：${err.message}${done.size ? `。前 ${done.size} 段已完成并保留，再点「分块转换」会从第 ${firstUndone()} 段继续` : ''}。`, 'error');
+                toastr.error(`第 ${idx}/${plan.total} 段输出结构不合格式`, 'CardLore AI');
+                return;
+            }
+            console.error('[CardLore] chunked convert failed', err);
+            const tip = useSt ? '' : '（若这个接口不可用，可在「AI 接口设置 → 调用方式」切到「使用 ST 当前连接」）';
+            setStatus(`分块转换失败：${err.message || err}${tip}`, 'error');
+            toastr.error(String(err.message || err), 'CardLore AI');
+        } finally {
+            clearInterval(progressTimer);
+            aiAbort = null;
+            setBusy(false);
+        }
+    })();
 }
 
 /**
@@ -1578,7 +1803,7 @@ let uiBusy = false;
 function setBusy(busy, text) {
     const cancellable = Boolean(busy) && Boolean(aiAbort);
     uiBusy = Boolean(busy);
-    $('#cardlore_parse, #cardlore_apply, #cardlore_export, #cardlore_clear, #cardlore_expand, #cardlore_expand_parse, #cardlore_expand_close, #cardlore_import_material, #cardlore_import_add, #cardlore_import_clear, #cardlore_wb_run, #cardlore_wb_apply, #cardlore_wb_clear, #cardlore_wb_refresh, #cardlore_wb_select, #cardlore_wb_dedupe, #cardlore_wb_merge, #cardlore_wb_newname').prop('disabled', busy).toggleClass('disabled', busy);
+    $('#cardlore_parse, #cardlore_apply, #cardlore_export, #cardlore_clear, #cardlore_expand, #cardlore_expand_parse, #cardlore_expand_close, #cardlore_import_material, #cardlore_import_add, #cardlore_import_clear, #cardlore_wb_run, #cardlore_wb_apply, #cardlore_wb_clear, #cardlore_wb_refresh, #cardlore_wb_select, #cardlore_wb_dedupe, #cardlore_wb_merge, #cardlore_wb_newname, #cardlore_budget_chunk').prop('disabled', busy).toggleClass('disabled', busy);
     // 「AI 适配」在**可中断**时必须保持可点 —— 它就是取消键；不可中断的阶段（写盘）照旧禁用。
     // 点了没用的按钮比没有按钮更糟，所以两种状态分得很清楚。
     $('#cardlore_ai').prop('disabled', busy && !cancellable).toggleClass('disabled', busy && !cancellable);

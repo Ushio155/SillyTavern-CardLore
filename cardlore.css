@@ -294,6 +294,22 @@
     color: #ff8a8a;
 }
 
+/* 体量提示条里的「分块转换」入口。
+   它刻意**不是** `.menu_button`：工具栏的 ≤640 布局是按 5 个按钮硬编码 order/flex 的，
+   多一个菜单按钮会把整行挤错位（红线 4）。这里只是提示条内的一个普通链接，独立一行显示，
+   窄屏换行也不会把提示文字挤成一列。忙态时由 setBusy 加 `.disabled`（锚点上 `disabled` 属性无效）。 */
+.cardlore_budget_link {
+    display: block;
+    margin-top: 3px;
+    font-weight: 600;
+    text-decoration: underline;
+    cursor: pointer;
+    color: inherit;
+}
+
+.cardlore_budget_link:hover { opacity: 0.82; }
+.cardlore_budget_link.disabled { pointer-events: none; opacity: 0.45; }
+
 /* 「上一版还在」提示条：上一轮创建的角色卡/世界书仍留在列表里时常驻在工具栏上方。
    宿主对卡与书都是"只增不减"（getUniqueName / getFreeWorldName），再点一次「应用」只会多一份，
    插件不能替用户删，只能在这里把它摆到眼前。只提示、不拦 —— 不参与任何错误列表，也不禁用按钮。 */

@@ -8,6 +8,8 @@
  *     模型容易把用户角色当成卡牌名称与描述主体。用【名称与角色归属】规则 + 素材预扫描 +
  *     输出后名称校正三层拦住。
  *  3. 结构跑偏/内容另写/被截断：结构守卫、忠实度守卫、截断续写，由 index.js 触发重试。
+ *  4. 单次装不下的长素材：`chunkInstruction` 给每一段说明"你只负责第 k/N 段"，
+ *     单段输出的守卫是更宽的 `isChunkOutput`（接受"只有条目"），合并由 src/chunker.js 做。
  *
  * 本模块不 import 任何 SillyTavern 模块，可被测试脚本单独动态导入。
  */
@@ -197,6 +199,35 @@ export const LEAN_CARD_SUFFIX = `【精简卡面（本次开启）】在**一行
 2. 其余原文内容（背景历史、势力组织、地点物品、数值系统、次要人物、流程与阈值）**整段移入【世界书】条目**，按对象分条、逐字保留，不要概括。
 3. 「常量: 是」最多 2 条，只放每轮都必须生效的铁律；其余一律靠关键词触发。
 4. 判断标准：把卡面单独发给一个陌生人，他读完应该知道"这是谁、怎么说话、在什么场景里"，而**不需要**读完就知道这个世界的全部设定 —— 那些在世界书里。`.trim();
+
+/**
+ * 「分块转换」时追加到 user 层的分段说明（第 k/N 段）。
+ *
+ * 为什么必须发：默认提示词要求"原文每一行都要有落点、输出一张完整的卡"。一段素材被单独送来时，
+ * 模型会**按整张卡把这个片段补全**（每段都自己编开场白、都把描述写成整个角色的总述），
+ * 于是 N 段拼起来就是 N 份互相矛盾的总述。这里把"你只负责这一段"说清楚，
+ * 同时把"本段没有就不写"的许可给足 —— 不给许可它会去补。
+ *
+ * 放在素材**之后**、尾部锚定**之前**：与风格样例同一个位置（在素材标记之外，
+ * 尾部锚定说的"标记之间"仍然只指素材），且贴近末尾、权重高。
+ * @param {{index: number, total: number, outline?: string}} info
+ * @returns {string}
+ */
+export function chunkInstruction({ index, total, outline } = {}) {
+    const k = Math.max(1, Number(index) || 1);
+    const n = Math.max(k, Number(total) || 1);
+    const plan = String(outline ?? '').trim();
+    return [
+        `【分段转换 · 第 ${k}/${n} 段】这份素材是整份设定的第 ${k} 段（共 ${n} 段），各段会分别发送，结果由机器拼成同一张卡。因此：`,
+        '1. 只转换**本段里出现的**文字；本段没有的字段整行省略，不要为了"凑一张完整的卡"去补写别的段的内容，也不要写"（本段无）""见后文"之类的占位。',
+        '2. 卡面字段写本段能支撑的部分就够（机器会按段序拼接并去掉重复行）：描述写本段涉及的身份/背景/机制，人格写本段体现的性格，系统提示写本段里的规则。',
+        '3. 开场白只在本段真的写了初见或开场场景时才输出；各段多出来的开场白会变成可选开局（替代开场白）。',
+        '4. 世界书条目照常输出；同一对象在两段里各写一条也没关系，机器会按名字合并（内容按行去重、关键词取并集）。',
+        `5. 本段里的每一行文字仍然都要有落点：不许因为"只是第 ${k} 段"就省略、缩句或概括。`,
+        '6. 不要提及"第几段"，不要写衔接语，不要解释你在分段。',
+        plan ? `【全文大纲（机器生成，只用来判断本段在整份设定的什么位置；不要照它写内容）】\n${plan}` : '',
+    ].filter(Boolean).join('\n');
+}
 
 /** 输出格式的必需要素（用于守卫打分） */
 const STRONG_MARKERS = [
@@ -524,14 +555,15 @@ export function stripCodeFence(content) {
 /**
  * 构造分层消息：system = 转换规则；user = 素材预扫描提示 + 素材（带区块标记）+ 尾部锚定。
  *
- * 两个**可选**开关（都不改默认提示词本体，所以「重置默认提示词」不会被它们污染）：
+ * 三个**可选**开关（都不改默认提示词本体，所以「重置默认提示词」不会被它们污染）：
  *  - `leanCard`：system 层追加 LEAN_CARD_SUFFIX（精简卡面 = 改落点，不删内容）；
  *  - `styleSample`：user 层在素材之后追加一段「风格样例」，只学语气不学内容。
  *    放在素材**之后**、尾部锚定**之前**：既贴近末尾（模型对最近的文字最敏感），
  *    又不落在两个素材标记之间（尾部锚定说的"标记之间的全部文字"仍然只指素材）。
+ *  - `chunk`：`{index, total, outline}` —— 分块转换时告诉模型"你只负责第 k/N 段"，位置同上。
  * @param {string} promptText 提示词（用户可自行修改，默认 DEFAULT_AI_PROMPT）
  * @param {string} rawText 待转换素材
- * @param {{leanCard?: boolean, styleSample?: string}} [opts]
+ * @param {{leanCard?: boolean, styleSample?: string, chunk?: {index: number, total: number, outline?: string}}} [opts]
  * @returns {{role: string, content: string}[]}
  */
 export function buildAiMessages(promptText, rawText, opts = {}) {
@@ -550,11 +582,15 @@ export function buildAiMessages(promptText, rawText, opts = {}) {
     const styleBlock = sample
         ? `【风格样例（只学语体，不是素材）】下面这段是用户提供的语体参考：只学它的句子长短、语气、用词与标点习惯（按【语体迁移】迁移到叙述字段），**不要**引用它的情节、人名或设定，不要为它建世界书条目，也不要把它当成待转换素材的一部分。\n<<<CARD_LORE_STYLE_BEGIN>>>\n${sample}\n<<<CARD_LORE_STYLE_END>>>`
         : '';
+    const chunkBlock = opts?.chunk
+        ? chunkInstruction({ ...opts.chunk, outline: String(opts.chunk.outline ?? '').split(MATERIAL_OPEN).join('').split(MATERIAL_CLOSE).join('') })
+        : '';
     const user = [
         `【待转换素材开始】${MATERIAL_OPEN}`,
         body,
         `【待转换素材结束】${MATERIAL_CLOSE}`,
         styleBlock,
+        chunkBlock,
         scan,
         MATERIAL_TRAILER,
     ].filter(s => s !== '').join('\n');
@@ -634,6 +670,20 @@ export function isEntryOutput(text) {
     if (!/关键词\s*[:：]/.test(s) || !/内容\s*[:：]/.test(s)) return false;
     if (/^\s*(?:名称|描述|人格|开场白|首条消息)\s*[:：]/m.test(s)) return false;
     return true;
+}
+
+/**
+ * 分块转换的单段输出守卫：接受"一整张卡"，也接受"只有条目"。
+ *
+ * 为什么必须比整卡守卫宽：一段素材完全可能不涉及这个角色本身（整段在写势力、地名、数值系统），
+ * 那一段的输出天然就是一串条目、没有名称与描述。硬用整卡守卫判它失败，每一段都会多烧
+ * 2 次重试然后必然失败 —— 而它其实完全正确。真正要求"必须有卡面"的是**合并后**的结果，
+ * 那一条由解析预览（`buildCard` 的「缺少必填字段」）来兜。
+ */
+export function isChunkOutput(text) {
+    const s = stripCodeFence(text);
+    if (!s.trim()) return false;
+    return isConversionOutput(s) || isEntryOutput(s);
 }
 
 /**
