@@ -20,6 +20,7 @@ import { readSourceFile, isSupportedSourceFile, MAX_SOURCE_FILE_SIZE } from './s
 import { buildOutputText, collectMissingLines, isFidelityAlarm } from './src/fidelity.js';
 import { classifyInputBudget, estimateTokens, SOFT_INPUT_CHARS, HARD_INPUT_CHARS } from './src/budget.js';
 import { groupDiagnostics, PREVIEW_GROUP_LIMIT } from './src/diagnostics.js';
+import { makeLastCreated, findResidue, describeResidue, residueNote } from './src/residue.js';
 import {
     entriesOf,
     entryTitle,
@@ -58,6 +59,8 @@ import {
     countEntryBlocks,
     EXTRACT_REPAIR_SUFFIX,
     EXTRACT_EMPTY_SUFFIX,
+    restorablePrompt,
+    consumeRestoredPrompt,
 } from './src/aiprompt.js';
 
 const MODULE_NAME = 'CardLore';
@@ -67,6 +70,11 @@ const DEFAULT_SETTINGS = {
     confirmBeforeCreate: true,
     /** 世界书补充：是否把「现有条目目录」发给模型用于去重（默认开，多消耗输入 token，只提示不拦截） */
     wbDedupe: true,
+    /**
+     * 上一次成功创建的东西（`{charName, avatar, bookName, at}`，见 src/residue.js）。
+     * 只用来在下次动手之前提醒"上一版还在"，不做任何自动删除 —— 删卡删书必须用户自己决定。
+     */
+    lastCreated: null,
 };
 
 /**
@@ -79,6 +87,8 @@ const DEFAULT_AI_SETTINGS = {
     model: 'gpt-5.4-nano',
     prompt: DEFAULT_AI_PROMPT,
     promptVersion: DEFAULT_AI_PROMPT_VERSION,
+    /** 升级默认提示词时被顶掉的自定义提示词副本（原来是 undefined，"有副本"本身是个状态） */
+    promptSuperseded: '',
     /** 调用方式：'st' = 直接使用 ST「API 连接」（免填 Key）；'custom' = 用下面填写的自定义接口 */
     apiMode: '',
 };
@@ -203,6 +213,8 @@ let materials = [];
 const MAX_MATERIALS = 20;
 /** 一次性的「AI 适配完成」提示（由 onAiConvert 写入、onParse 显示后清除） */
 let lastAiNote = '';
+/** 本次会话里是否真的建出过"第二份"（决定「上一版还在」提示条要不要常驻，见 refreshResidueNote） */
+let residueDupThisSession = false;
 
 jQuery(async function () {
     const settings = (extension_settings[MODULE_NAME] = extension_settings[MODULE_NAME] || {});
@@ -349,6 +361,9 @@ function openPopup() {
         applyAiMode(extension_settings[MODULE_NAME].ai.apiMode === 'custom' ? 'custom' : 'st', { save: false, announce: false });
         // 世界书列表可能在别处被改过（新建/删除/重命名），每次打开都重新读一遍
         refreshWorldbookSelect();
+        // 角色/世界书也可能在别处被删过：上一版还在不在、有没有被顶掉的提示词，每次打开都重新判一遍
+        refreshResidueNote();
+        renderRestorePromptButton();
         return;
     }
 
@@ -372,6 +387,7 @@ function openPopup() {
                     </div>
                     <div id="cardlore_materials" class="cardlore_materials" style="display:none;"></div>
                     <div id="cardlore_budget" class="cardlore_budget" style="display:none;"></div>
+                    <div id="cardlore_residue" class="cardlore_residue" style="display:none;"></div>
                     <div class="cardlore_toolbar">
                         <div id="cardlore_ai" class="menu_button"><i class="fa-solid fa-robot"></i>&nbsp;AI 适配</div>
                         <div id="cardlore_parse" class="menu_button">解析预览</div>
@@ -411,6 +427,7 @@ function openPopup() {
                             <div class="cardlore_toolbar">
                                 <div id="cardlore_ai_save" class="menu_button">保存设置</div>
                                 <div id="cardlore_ai_reset" class="menu_button">重置默认提示词</div>
+                                <div id="cardlore_ai_restore" class="menu_button disabled" title="把上次升级默认提示词时被顶掉的那份自定义提示词填回上面的输入框">恢复上次的提示词</div>
                             </div>
                         </div>
                     </div>
@@ -571,6 +588,9 @@ function openPopup() {
     $('#cardlore_ai_toggle').on('click', () => $('#cardlore_ai_settings_body').slideToggle(200));
     $('#cardlore_ai_save').on('click', saveAiSettings);
     $('#cardlore_ai_reset').on('click', resetAiPrompt);
+    $('#cardlore_ai_restore').on('click', restoreAiPrompt);
+    renderRestorePromptButton();
+    refreshResidueNote();
 
     // 预设方案 + 调用方式：渲染 + 展开折叠 + 一键填入
     $('#cardlore_ai_presets_body').html(renderPresetsHtml());
@@ -1371,17 +1391,107 @@ function saveAiSettings() {
     settings.ai.apiKey = String($('#cardlore_ai_key').val() || '').trim();
     settings.ai.model = String($('#cardlore_ai_model').val() || '').trim();
     settings.ai.prompt = String($('#cardlore_ai_prompt').val() || '');
+    // 恢复回来的副本一旦被保存进 prompt，副本本身就没用了（再点一次「恢复」只会把之后的修改冲掉）
+    const consumed = consumeRestoredPrompt(settings.ai);
+    renderRestorePromptButton();
     saveSettingsDebounced();
     const st = stConnectionInfo();
+    const extra = consumed ? '（「恢复上次的提示词」的副本已随本次保存归档）' : '';
     setStatus(settings.ai.apiMode === 'st'
-        ? `AI 设置已保存（调用方式：使用 ST 当前连接${st.ok ? ` · ${st.label} · ${st.model}` : ''}）。`
-        : 'AI 设置已保存（调用方式：自定义接口）。', 'info');
+        ? `AI 设置已保存（调用方式：使用 ST 当前连接${st.ok ? ` · ${st.label} · ${st.model}` : ''}）。${extra}`
+        : `AI 设置已保存（调用方式：自定义接口）。${extra}`, 'info');
 }
 
 function resetAiPrompt() {
     $('#cardlore_ai_prompt').val(DEFAULT_AI_PROMPT);
     extension_settings[MODULE_NAME].ai.promptVersion = DEFAULT_AI_PROMPT_VERSION;
     setStatus('提示词已重置为默认，点击「保存设置」生效。', 'info');
+}
+
+/**
+ * 「恢复上次的提示词」按钮状态。**不可点时保留按钮、只置灰，不隐藏** ——
+ * 隐藏等于"用户永远不知道有这个救生圈"，而被顶掉提示词的人恰恰是最需要它的那批人。
+ */
+function renderRestorePromptButton() {
+    const pending = restorablePrompt(extension_settings[MODULE_NAME].ai);
+    $('#cardlore_ai_restore')
+        .toggleClass('disabled', !pending)
+        .attr('title', pending
+            ? `把上次被默认提示词升级顶掉的那份自定义提示词（${pending.length} 字）填回上面的输入框`
+            : '没有可恢复的提示词：只有「升级默认提示词」顶掉过你的自定义提示词时才会留副本');
+}
+
+/**
+ * 把被顶掉的自定义提示词填回输入框（只是填回来，仍要点「保存设置」才生效）。
+ * 与「重置默认提示词」相反：那个是换成默认值、且**找不回**自定义文本，这个才是找回路。
+ */
+function restoreAiPrompt() {
+    const pending = restorablePrompt(extension_settings[MODULE_NAME].ai);
+    if (!pending) {
+        setStatus('没有可恢复的提示词（只有被默认提示词升级顶掉过的自定义提示词才会留副本）。', 'warn');
+        return;
+    }
+    $('#cardlore_ai_prompt').val(pending);
+    setStatus(`已把上次被覆盖的自定义提示词（${pending.length} 字）填回输入框，点「保存设置」生效。`, 'info');
+}
+
+/** 当前角色列表（宿主 1.18.0：`getContext().characters`；加载完成前可能是 undefined） */
+function currentCharacters() {
+    try {
+        const chars = getContext()?.characters;
+        return Array.isArray(chars) ? chars : [];
+    } catch {
+        return [];
+    }
+}
+
+/** 对照当前列表，找出上一次创建、且仍然存在的东西（纯函数见 src/residue.js） */
+function currentResidue() {
+    const settings = extension_settings[MODULE_NAME];
+    return findResidue(settings.lastCreated, {
+        characters: currentCharacters(),
+        worldNames: Array.isArray(world_names) ? world_names : [],
+    });
+}
+
+/**
+ * 刷新「上一版还在」提示条并返回这次的判定结果。
+ * 只提示、不拦：不参与 collectErrors，也不禁用任何按钮 —— 删不删是用户的事。
+ *
+ * 显示策略（为什么不是"有残留就一直显示"）：
+ *   - **动手那一刻永远显示**（`force`）：这才是"再点一次会多一份"真正起作用的时间点；
+ *   - 平面常驻**只限本次会话里真的建出了第二份**（`residueDupThisSession`）。否则每个建过
+ *     一张卡的用户，从此每次打开弹窗都顶着一行黄字 —— 那种"永远亮着的警告"实际效果是
+ *     教会用户忽略警告。它也不需要持久化：结论只对"刚重复创建过"的当下有意义。
+ * @param {string} [createHint] 紧随其后的那句话随操作不同（「应用」/「新建并写入」）
+ * @param {{force?: boolean}} [opts] force = 正在动手，必须显示
+ */
+function refreshResidueNote(createHint, { force = false } = {}) {
+    const residue = currentResidue();
+    const note = residueNote(residue, createHint);
+    const $bar = $('#cardlore_residue');
+    if (!note) {
+        residueDupThisSession = false;      // 东西都删干净了，本次会话的"已重复"也就作废了
+        $bar.hide().text('');
+        return residue;
+    }
+    if (!force && !residueDupThisSession) { $bar.hide().text(''); return residue; }
+    $bar.text(note).show();
+    return residue;
+}
+
+/**
+ * 记下这一次创建的东西（下次动手前用来提醒"上一版还在"）；只记不删。
+ * @param {{charName?: string, avatar?: string, bookName?: string, duplicate?: boolean}} info
+ *        duplicate = 这次创建时上一版还在（即列表里已经有两份了）
+ */
+function rememberCreated({ charName, avatar, bookName, duplicate = false }) {
+    const settings = extension_settings[MODULE_NAME];
+    const next = makeLastCreated({ charName, avatar, bookName });
+    if (!next) return;
+    settings.lastCreated = next;
+    if (duplicate) residueDupThisSession = true;
+    saveSettingsDebounced();
 }
 
 function setStatus(text, type = 'info') {
@@ -1886,6 +1996,9 @@ async function onWbApply() {
         return;
     }
 
+    // 「新建世界书」同样是"只增不减"：上一本还在就再建一本（名字不同 ⇒ 两本并存）。只提示不拦。
+    const previousBooks = isNewBook ? describeResidue(refreshResidueNote('再点「新建并写入」会再建一本', { force: true })) : '';
+
     try {
         setBusy(true, isNewBook ? '正在新建世界书…' : '正在写入世界书…');
         const payload = picked.map(it => ({ entry: it.entry, action: it.action, matchedUid: it.matchedUid, mode: it.mode }));
@@ -1900,7 +2013,11 @@ async function onWbApply() {
             });
 
         if (isNewBook) {
+            rememberCreated({ bookName: newName, duplicate: Boolean(previousBooks) });
             toastr.success(`已新建世界书「${newName}」：写入 ${counts.added} 条条目（没有创建角色卡）`, 'CardLore');
+            if (previousBooks) {
+                toastr.warning(`上一版（${previousBooks}）没有删除，世界书列表里现在有两本。要覆盖请先删掉旧的那本。`, 'CardLore', { timeOut: 12000 });
+            }
             setStatus(`✅ 已新建世界书「${newName}」：${counts.added} 条条目（跳过 ${counts.skipped}）。没有创建角色卡 —— 需要的话可在 ST「世界书」面板里把它绑定给任意角色，或留作常驻世界书。`, 'info');
             wbResult = null;
             $('#cardlore_wb_preview').empty();
@@ -2070,10 +2187,13 @@ async function onApply() {
     }
 
     const settings = extension_settings[MODULE_NAME];
+    // 动手之前先看一眼上一版还在不在：宿主对角色卡/世界书都是"只增不减"，再点一次只会多一份。
+    // 只提示不拦（不进 collectErrors、不禁用按钮）—— 删不删是用户的事。
+    const previous = describeResidue(refreshResidueNote(undefined, { force: true }));
     if (settings.confirmBeforeCreate && !applyArmed) {
         applyArmed = true;
         $('#cardlore_apply').text('再次点击确认创建');
-        setStatus('再次点击「应用」确认创建。将新建角色卡，并保存/绑定世界书。', 'warn');
+        setStatus(`再次点击「应用」确认创建。将新建角色卡，并保存/绑定世界书。${previous ? `注意：上一版 ${previous} 还在，这次会再建一份。` : ''}`, 'warn');
         setTimeout(() => {
             applyArmed = false;
             $('#cardlore_apply').text('应用：创建角色+世界书');
@@ -2083,13 +2203,19 @@ async function onApply() {
 
     try {
         setBusy(true, '正在应用…');
-        const { avatar } = await applyToST({
+        const { avatar, bookName } = await applyToST({
             createSave: r.card.createSave,
             cardData: r.card.cardData,
             worldBook: r.world?.book ?? null,
             settings,
             onProgress: msg => setStatus(msg, 'info'),
         });
+        // 记下这次的产物：下次打开/动手前用它对当前列表判"上一版还在不在"
+        rememberCreated({ charName: r.card.createSave.name, avatar, bookName, duplicate: Boolean(previous) });
+        // 上一版没删的情况下明确说一句：此刻列表里确实已经有同名两份了
+        if (previous) {
+            toastr.warning(`上一版（${previous}）没有删除，现在列表里有两份。要覆盖请先删掉旧的那份再点「应用」。`, 'CardLore', { timeOut: 12000 });
+        }
         toastr.success(`角色「${r.card.createSave.name}」创建成功`, 'CardLore');
         try {
             selectCharacterById(avatar);

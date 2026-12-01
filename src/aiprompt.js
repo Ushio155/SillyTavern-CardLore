@@ -123,6 +123,34 @@ export const DEFAULT_AI_PROMPT = `你是 CardLore 的「格式转换器」。你
 /** 提示词版本号：升级默认提示词后 +1，已保存旧提示词的用户会自动迁移到新版 */
 export const DEFAULT_AI_PROMPT_VERSION = 10;
 
+/**
+ * 升级默认提示词时，用户自己改过的那份被顶掉之前会留一份副本（`settings.ai.promptSuperseded`）。
+ * 这里把它取出来给「恢复上次的提示词」按钮用：只有**非空白字符串**才算有东西可恢复。
+ * 为什么要单独成函数：设置里的值可能是 undefined / null / 空白（手改过设置），
+ * 而"有副本"与"副本是空的"在 UI 上是两件事（前者可点，后者必须不可点）。
+ * @param {{promptSuperseded?: unknown}} ai settings.ai
+ * @returns {string} 可恢复的提示词原文；没有则空串
+ */
+export function restorablePrompt(ai) {
+    const s = ai && typeof ai.promptSuperseded === 'string' ? ai.promptSuperseded : '';
+    return s.trim() ? s : '';
+}
+
+/**
+ * 副本被恢复回输入框并**保存**之后，它就没有继续留着的意义了（内容已经回到 `ai.prompt` 里，
+ * 再点一次「恢复」只会把用户之后的修改又冲掉）。所以保存时按内容相等判断后清掉。
+ * 只清副本，不动 `prompt` —— 保存那一侧已经把 textarea 的值写进去了。
+ * @param {{prompt?: string, promptSuperseded?: string}} ai
+ * @returns {boolean} 是否真的清掉了一份
+ */
+export function consumeRestoredPrompt(ai) {
+    if (!ai) return false;
+    const pending = restorablePrompt(ai);
+    if (!pending || ai.prompt !== pending) return false;
+    delete ai.promptSuperseded;
+    return true;
+}
+
 /** 素材区块标记（同时用中文说明与不可被素材混淆的英文标记） */
 export const MATERIAL_OPEN = '<<<CARD_LORE_MATERIAL_BEGIN>>>';
 export const MATERIAL_CLOSE = '<<<CARD_LORE_MATERIAL_END>>>';
