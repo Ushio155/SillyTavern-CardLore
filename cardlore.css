@@ -405,12 +405,16 @@
 .cardlore_wb_tools .menu_button { font-size: 0.86em; }
 
 /* ST 的 .menu_button 是 `width: min-content`。中文没有词间空格，它的"最小内容宽度"就是
-   **一个字宽** —— 于是按钮被压成竖排单字。`.cardlore_toolbar` 与 `.cardlore_expand` 早就
-   各自复位过（见 ≤768 段的注释），但世界书补充的按钮不在 `.cardlore_toolbar` 里、也没赶上
-   那几处修复：手机上「生成条目 / 应用到世界书 / 清空」变成三根竖排黑条（用户截图）。
-   复位一次即可，跟 `.cardlore_expand` 用的是同一招。 */
-.cardlore_wb_tools .menu_button,
-.cardlore_wb_refresh {
+   **一个字宽** —— 于是按钮被压成竖排单字（用户手机截图：世界书补充那三根黑条）。
+   这个锅不由 .menu_button 背，但复位必须做在**插件自己身上**，而且不能只修看得见的那一组：
+   本 lab 里有非插件样式表给 `.menu_button` 补了 white-space:nowrap（`#cardlore_parse` 实测
+   命中的 nowrap 来自外部 sheet，不是 cardlore.css），min-content 于是等于文字宽度 ——
+   桌面/手机看着都正常，**换个主题或换台设备就塌**。实测（把 nowrap 拿掉后）：桌面的整排
+   工具栏、保存设置/重置默认提示词、全屏编辑器的"完成"，以及预设方案的"启用/填入"全都会塌。
+   所以弹窗层与全屏层里**所有** .menu_button 一律先复位宽度（不靠 white-space 撑着），
+   再按断点做各自的布局。断言见 probe-features 的 F25 / F26。 */
+.cardlore_popup .menu_button,
+.cardlore_expand_overlay .menu_button {
     width: auto;
     white-space: nowrap;
 }
@@ -1049,6 +1053,9 @@
     .cardlore_ai_preset_use {
         padding: 8px 12px;
         text-align: center;
+        /* 弹窗层统一复位给了 `width: auto`，而这里是 column + `align-items: stretch`
+           ⇒ 会被拉成整行。保持原设计（贴右、内容宽），别顺手把版式改了 */
+        align-self: flex-end;
     }
 
     .cardlore_ai_mode_row .cardlore_ai_mode_btn {
