@@ -10,8 +10,8 @@
  *     不触碰 create_save/DOM，天然规避「编辑模式 vs 新建模式」状态问题。
  */
 import { getRequestHeaders, name1, getCharacters } from '../../../../../script.js';
-import { saveWorldInfo, updateWorldInfoList, getFreeWorldName, deleteWorldInfo, loadWorldInfo, createWorldInfoEntry } from '../../../../world-info.js';
-import { mergeEntryUpdate, fingerprintWorldbook } from './worldbook.js';
+import { saveWorldInfo, updateWorldInfoList, getFreeWorldName, deleteWorldInfo, loadWorldInfo, createWorldInfoEntry, world_names } from '../../../../world-info.js';
+import { mergeEntryUpdate, fingerprintWorldbook, validateBookName, findExistingBookName } from './worldbook.js';
 
 /**
  * @param {object} params
@@ -89,14 +89,53 @@ export async function applyToST({ createSave, cardData, worldBook, settings, onP
 }
 
 /**
+ * 把条目摊进 `data.entries`（「写入已有书」与「新建书」共用这一段）。
+ *
+ * uid 一律走 ST 的 createWorldInfoEntry（内部 getFreeWorldEntryUid）：
+ * **绝不能自己算 max(uid)+1** —— 撞号会静默覆盖一条旧条目。
+ *
+ * @param {{bookName: string, data: object, items: any[], onProgress?: (msg: string) => void}} params
+ * @returns {{added: number, updated: number, appended: number, skipped: number, total: number}}
+ */
+function scatterItems({ bookName, data, items, onProgress = () => { } }) {
+    const counts = { added: 0, updated: 0, appended: 0, skipped: 0, total: items.length };
+    for (const item of items) {
+        const mode = item?.mode ?? (item?.action === 'update' ? 'replace' : 'add');
+        if (!item?.entry || mode === 'skip') { counts.skipped += 1; continue; }
+
+        if (mode === 'replace' || mode === 'append') {
+            const key = String(item.matchedUid);
+            const target = data.entries[key];
+            if (target && typeof target === 'object') {
+                if (mode === 'append') {
+                    target.content = [String(target.content ?? '').trim(), String(item.entry.content ?? '').trim()].filter(Boolean).join('\n\n');
+                    mergeEntryUpdate(target, { key: item.entry.key, keysecondary: item.entry.keysecondary, content: target.content });
+                    counts.appended += 1;
+                } else {
+                    mergeEntryUpdate(target, item.entry);
+                    counts.updated += 1;
+                }
+                continue;
+            }
+            // 目标没了（预览后被删；新建书本来就没有旧条目）→ 降级为新增，而不是静默丢掉这条
+            onProgress(`条目「${item.entry.comment || item.entry.key?.[0] || '?'}」的目标条目不存在，按新增写入`);
+        }
+
+        const created = createWorldInfoEntry(bookName, data);
+        if (!created) { counts.skipped += 1; continue; }
+        Object.assign(created, item.entry, { uid: created.uid });
+        counts.added += 1;
+    }
+    return counts;
+}
+
+/**
  * 「世界书补充」：把预览里勾选的条目写进**已有**世界书（不新建卡、不新建书）。
  *
  * 与 applyToST 的关键差别：
  *  - 不建新书 ⇒ 不需要回滚（写失败时旧书还是旧的，saveWorldInfo 是整本一次写入）
  *  - 用 loadWorldInfo 拿到的是 ST 缓存里的**副本**（world-info.js 的 worldInfoCache 是
  *    cloneOnGet），所以本地改动必须靠 saveWorldInfo 落盘，改完不回写就等于没做
- *  - uid 一律走 ST 的 createWorldInfoEntry（内部 getFreeWorldEntryUid）；
- *    **绝不能自己算 max(uid)+1** —— 撞号会静默覆盖一条旧条目
  *
  * @param {object} params
  * @param {string} params.bookName 目标世界书名
@@ -122,38 +161,58 @@ export async function applyEntriesToWorldbook({ bookName, items, expectedFingerp
         }
     }
 
-    const counts = { added: 0, updated: 0, appended: 0, skipped: 0, total: items.length };
-    for (const item of items) {
-        const mode = item?.mode ?? (item?.action === 'update' ? 'replace' : 'add');
-        if (!item?.entry || mode === 'skip') { counts.skipped += 1; continue; }
-
-        if (mode === 'replace' || mode === 'append') {
-            const key = String(item.matchedUid);
-            const target = data.entries[key];
-            if (target && typeof target === 'object') {
-                if (mode === 'append') {
-                    target.content = [String(target.content ?? '').trim(), String(item.entry.content ?? '').trim()].filter(Boolean).join('\n\n');
-                    mergeEntryUpdate(target, { key: item.entry.key, keysecondary: item.entry.keysecondary, content: target.content });
-                    counts.appended += 1;
-                } else {
-                    mergeEntryUpdate(target, item.entry);
-                    counts.updated += 1;
-                }
-                continue;
-            }
-            // 目标没了（预览后被删）→ 降级为新增，而不是静默丢掉这条
-            onProgress(`条目「${item.entry.comment || item.entry.key?.[0] || '?'}」的目标条目已不存在，按新增写入`);
-        }
-
-        const created = createWorldInfoEntry(bookName, data);
-        if (!created) { counts.skipped += 1; continue; }
-        Object.assign(created, item.entry, { uid: created.uid });
-        counts.added += 1;
-    }
+    const counts = scatterItems({ bookName, data, items, onProgress });
 
     onProgress(`写入世界书「${bookName}」…`);
     await saveWorldInfo(bookName, data, true);
     await updateWorldInfoList();
+    return counts;
+}
+
+/**
+ * 「仅创建世界书」：用抽取结果**新建**一本世界书，全程不碰角色卡。
+ *
+ * 和 `createNewWorldInfo()`（宿主那个）的区别，以及为什么不用它：
+ *  - 宿主版会先写一本空书、再自己刷新列表，而且会去动 `#world_editor_select`（替用户打开编辑器）；
+ *    我们是"攒好条目一次写"，没有「写了一半的空书」这种中间态
+ *  - 宿主版名称重复时走 ST 自己的确认逻辑（非交互模式只会弹一条**英文** toastr 并返回 false），
+ *    这里直接给中文错误并说明不会覆盖 —— 用户能看懂发生了什么
+ *  - uid 仍然走 createWorldInfoEntry，不自己算
+ *
+ * @param {object} params
+ * @param {string} params.bookName 新书名（用 validateBookName 校验过）
+ * @param {{entry: object, mode: 'add'|'replace'|'append'|'skip'}[]} params.items
+ * @param {(msg: string) => void} [params.onProgress]
+ * @returns {Promise<{added: number, updated: number, appended: number, skipped: number, total: number}>}
+ */
+export async function createWorldbookWithEntries({ bookName, items, onProgress = () => { } }) {
+    const checked = validateBookName(bookName);
+    if (!checked.ok) throw new Error(checked.error);
+    const name = checked.name;
+    if (!Array.isArray(items) || !items.length) throw new Error('没有要写入的条目');
+
+    // 内存里的 world_names 可能已经过期（用户刚在 ST 面板或另一个标签页建过同名的书）：
+    // 覆盖整本世界书是不可逆的，这里先按服务端列表刷新一次再判重 —— 宁可多一个请求
+    await updateWorldInfoList();
+    const existing = findExistingBookName(world_names, name);
+    if (existing) {
+        throw new Error(`已经有一本名叫「${existing}」的世界书了：为避免覆盖它，请换个名字（世界书名不区分大小写）。`);
+    }
+
+    // 新书从零开始：没有旧条目可比对，也就没有「更新/追加」的目标
+    const data = { entries: {} };
+    const counts = scatterItems({ bookName: name, data, items, onProgress });
+    if (!counts.added) throw new Error('没有任何条目被写入：请检查勾选后再试。');
+
+    onProgress(`新建世界书「${name}」…`);
+    await saveWorldInfo(name, data, true);
+    await updateWorldInfoList();
+
+    // saveWorldInfo → _save 只发 POST、**不看 HTTP 状态**（也没返回值），
+    // 所以"真的写成功了"只能靠列表回读确认；否则一次失败的写入会被当成成功报给用户
+    if (!findExistingBookName(world_names, name)) {
+        throw new Error(`新建没有生效：世界书列表里没有「${name}」。请到 ST 的「世界书」面板确认，或稍后重试。`);
+    }
     return counts;
 }
 

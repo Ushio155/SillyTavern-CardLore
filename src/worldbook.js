@@ -7,6 +7,7 @@
  *  3) 去重分类：新条目 → 新增 / 更新 / 冲突（本地名字与关键词匹配，不交给模型判断）
  *  4) 常驻成本告警：大卡世界书常驻条目每轮都进上下文，只提醒、不阻断
  *  5) 输出体检：没有关键词、内容过长、内容在素材里找不到对应文字（疑似编造）
+ *  6) 「仅创建世界书」的新书名校验与重名判定（新书要落盘，名字必须能原样成为文件名）
  *
  * 为什么去重判定必须本地做：让模型回答"这条是不是已经有了"，它会漏看目录、
  * 会照抄目录、会为目录里的条目编造素材里没有的信息。分工是——
@@ -257,6 +258,9 @@ export function buildReferenceBlock(entries, opts = {}) {
 /**
  * 常驻条目过多时给一句提示。永远是提示：部分用户不在乎 token 消耗，
  * 因此这里**不得**返回错误、不得参与 onApply / onAiConvert 的拦截判断。
+ * @param {object|array} entries 条目（已有书）/ 条目数组（新建书用 `items.map(i => i.entry)`）
+ * @param {{maxCount?: number, maxChars?: number, forNewBook?: boolean}} [opts]
+ *        `forNewBook` 只改措辞（「新建的书将有」）：新建时这本书还不存在，说"目标世界书有"是错的
  * @returns {string|null} 文案；未超阈值返回 null
  */
 export function constantCostWarning(entries, opts = {}) {
@@ -265,7 +269,8 @@ export function constantCostWarning(entries, opts = {}) {
     const { constantCount, constantChars } = constantStats(entries);
     if (!constantCount) return null;
     if (constantCount < maxCount && constantChars < maxChars) return null;
-    return `⚠ 目标世界书有 ${constantCount} 条常驻条目（合计约 ${constantChars} 字），每轮对话都会进上下文。`
+    const subject = opts.forNewBook ? '新建的书将有' : '目标世界书有';
+    return `⚠ ${subject} ${constantCount} 条常驻条目（合计约 ${constantChars} 字），每轮对话都会进上下文。`
         + 'ST 世界书预算默认只占上下文的 25%，超出会按 order 静默丢弃条目（可在世界书设置里打开溢出告警）。'
         + '不在乎这些 token 消耗的话可以忽略这条提示。';
 }
@@ -448,4 +453,62 @@ export function mergeEntryUpdate(target, source) {
         target.keysecondary = union(target.keysecondary, source.keysecondary);
     }
     return target;
+}
+
+/* ---------------- 9) 「仅创建世界书」：新书名校验与重名判定 ---------------- */
+
+/**
+ * 这些字符会被服务端 `sanitize-filename` **悄悄删掉**（`/api/worldinfo/edit` 里
+ * `sanitize(name + '.json')`），于是落盘文件名和我们传进去的名字对不上：
+ * 建完之后 `world_names` 里没有"我们以为的名字"，自动选中、后续补写全部静默落空。
+ * 与其事后猜，不如写入前就拒 —— 反正这些字符当书名也没人会想要。
+ */
+const BOOK_NAME_BAD_RE = /[<>:"/\\|?*\u0000-\u001f]/;
+const BOOK_NAME_MAX = 64;
+
+/**
+ * 校验新建世界书的名字。
+ * @param {string} raw 用户输入
+ * @returns {{ok: boolean, name: string, error: string}}
+ */
+export function validateBookName(raw) {
+    const name = String(raw ?? '').trim();
+    if (!name) {
+        return { ok: false, name: '', error: '请先给新建的世界书起个名字（例如「青岚宗设定集」）。' };
+    }
+    if (BOOK_NAME_BAD_RE.test(name)) {
+        return { ok: false, name, error: '世界书名里不能有 \\ / : * ? " < > | 这些字符：ST 会把它们悄悄删掉，导致书名和文件对不上。' };
+    }
+    // sanitize-filename 还会去掉结尾的点和空格（trim 已经处理了空格），去掉后就改名了
+    if (name.endsWith('.')) {
+        return { ok: false, name, error: '世界书名不能以「.」结尾：ST 会把结尾的点去掉，导致书名和文件对不上。' };
+    }
+    const len = charLength(name);
+    if (len > BOOK_NAME_MAX) {
+        return { ok: false, name, error: `世界书名太长（${len} 字，最多 ${BOOK_NAME_MAX} 字）。` };
+    }
+    return { ok: true, name, error: '' };
+}
+
+/**
+ * 世界书名是否同一个：ST 自己判重名用 `equalsIgnoreCaseAndAccents`，而且
+ * Windows 文件系统本身不区分大小写 —— 所以「QingLan」「qinglan」在建书这事上是同一本。
+ */
+export function sameBookName(a, b) {
+    const na = String(a ?? '').trim().toLowerCase();
+    const nb = String(b ?? '').trim().toLowerCase();
+    return Boolean(na) && na === nb;
+}
+
+/**
+ * 在现有书名列表里找同名的（用来拒绝覆盖）。
+ * @param {string[]} names `world_names`
+ * @param {string} raw 想用的名字
+ * @returns {string} 命中的那个现有名字（用它的写法回报给用户）；没有则空串
+ */
+export function findExistingBookName(names, raw) {
+    const list = Array.isArray(names) ? names : [];
+    const name = String(raw ?? '').trim();
+    if (!name) return '';
+    return list.find(n => sameBookName(n, name)) ?? '';
 }

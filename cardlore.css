@@ -338,6 +338,12 @@
     min-width: 120px;
 }
 
+/* 「仅创建世界书」的新书名输入框：和下拉框同样伸缩，窄屏换行后仍可用 */
+.cardlore_wb_newname {
+    flex: 1 1 180px;
+    min-width: 120px;
+}
+
 .cardlore_wb_refresh { flex: 0 0 auto; font-size: 0.9em; }
 
 .cardlore_wb_book {
@@ -357,6 +363,9 @@
 }
 
 .cardlore_wb_dedupe_label { display: flex; align-items: center; gap: 6px; cursor: pointer; }
+
+/* 新建模式下「参考现有条目去重」被禁用（不隐藏：让用户看到它还在，只是这本新书没有可比对的内容） */
+.cardlore_wb_dedupe_label.disabled { opacity: 0.55; cursor: default; }
 
 .cardlore_wb_link { font-size: 0.82em; opacity: 0.85; }
 
