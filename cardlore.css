@@ -14,6 +14,18 @@
     color: var(--SmartThemeBodyColor);
 }
 
+/* 设置抽屉标题栏的「一键生成」：它是**唯一一个**住在弹窗层/全屏层之外的文字按钮
+   （宿主把扩展设置放在右侧抽屉里），因此吃不到下面那条整层复位。
+   它自己是 flex row 里的 flex item、旁边的标题是 flexGrow ⇒ 行一挤就会按 ST 的
+   `width: min-content` 缩成「中文一个字宽」。这里自己给出宽度来源：
+   nowrap 让 min-content 等于整段文字宽，`flex: 0 0 auto` 让行内挤压也压不窄它。
+   判据与 `check-menu-buttons.mjs`（L0 静态闸门）和 probe-features F26 的登记一致 —— 见 SUMMARY 红线 19。 */
+#cardlore_quick_create {
+    flex: 0 0 auto;
+    width: auto;
+    white-space: nowrap;
+}
+
 /* 「AI 适配」：透明背景 + 琥珀色字体（重置 .menu_button 的 grayscale 滤镜，避免颜色被去饱和） */
 #cardlore_ai {
     color: #f2c94c !important;
