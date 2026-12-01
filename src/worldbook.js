@@ -8,6 +8,7 @@
  *  4) 常驻成本告警：大卡世界书常驻条目每轮都进上下文，只提醒、不阻断
  *  5) 输出体检：没有关键词、内容过长、内容在素材里找不到对应文字（疑似编造）
  *  6) 「仅创建世界书」的新书名校验与重名判定（新书要落盘，名字必须能原样成为文件名）
+ *  7) 批次内同名条目的自动合并：同一个对象被分段抽了两遍时并成一条（**只认同名，不认同关键词**）
  *
  * 为什么去重判定必须本地做：让模型回答"这条是不是已经有了"，它会漏看目录、
  * 会照抄目录、会为目录里的条目编造素材里没有的信息。分工是——
@@ -391,11 +392,16 @@ export function entryEvidence(entry, material) {
 
 /**
  * 抽取结果体检：不阻断，只给逐条提示（高严重度的条目在预览里默认不勾选）。
+ *
+ * ⚠️ `book?.entries ?? book` 这个写法对**数组**是错的：数组自带 `entries` 方法，
+ * 于是 `book?.entries` 拿到的是函数、`Object.values(fn)` 是 `[]` —— 症状是"传数组进来
+ * 一条提示都没有"，而且完全不报错（v1.3.2 合并后改成传数组时踩到，靠 J9 抓到）。
+ * @param {{entries?: object}|object[]} book 世界书（`{entries}`）或**条目数组**
  * @returns {{uid: any, title: string, severity: 'high'|'low', message: string}[]}
  */
 export function extractionWarnings(book, material) {
     const out = [];
-    const entries = entriesOf(book?.entries ?? book);
+    const entries = entriesOf(Array.isArray(book) ? book : (book?.entries ?? book));
     for (const e of entries) {
         const title = entryTitle(e);
         if (!entryKeywords(e).length) {
@@ -447,12 +453,17 @@ export function fingerprintWorldbook(entries) {
  */
 export function mergeEntryUpdate(target, source) {
     target.content = String(source?.content ?? target?.content ?? '');
-    const union = (a, b) => [...new Set([...(Array.isArray(a) ? a : []), ...(Array.isArray(b) ? b : [])])];
-    target.key = union(target.key, source?.key);
+    target.key = unionKeys(target.key, source?.key);
     if (Array.isArray(source?.keysecondary) && source.keysecondary.length) {
-        target.keysecondary = union(target.keysecondary, source.keysecondary);
+        target.keysecondary = unionKeys(target.keysecondary, source.keysecondary);
     }
     return target;
+}
+
+/** 关键词并集（去重保序）。两处合并规则共用：写入已有书（上面）与批次内合并（第 10 节） */
+function unionKeys(a, b) {
+    const clean = v => (Array.isArray(v) ? v.map(s => String(s ?? '').trim()).filter(Boolean) : []);
+    return [...new Set([...clean(a), ...clean(b)])];
 }
 
 /* ---------------- 9) 「仅创建世界书」：新书名校验与重名判定 ---------------- */
@@ -511,4 +522,99 @@ export function findExistingBookName(names, raw) {
     const name = String(raw ?? '').trim();
     if (!name) return '';
     return list.find(n => sameBookName(n, name)) ?? '';
+}
+
+/* ---------------- 10) 批次内同名条目的自动合并 ---------------- */
+
+/**
+ * 按行去重拼接两段内容：A 的行先全部保留，B 里 A 没有的行追加在后面。
+ *
+ * 只去重**整行同一**（折叠空白后）的行。语义相近但措辞不同的两行不合并 ——
+ * 那是同一对象的两种描述，删掉哪一句都是丢信息，而合并的目的恰恰是"不丢"。
+ * 顺序也刻意保留"先出现的在前"：用户读预览看到的就是原文的叙述次序。
+ * @param {string} a 先前那一段的内容
+ * @param {string} b 后出现那一段的内容
+ * @returns {string} 合并后的内容
+ */
+export function mergeEntryContent(a, b) {
+    const left = String(a ?? '');
+    const right = String(b ?? '');
+    if (!left.trim()) return right;
+    if (!right.trim()) return left;
+    const norm = s => s.replace(/\s+/g, ' ').trim();
+    const seen = new Set(left.split('\n').map(norm).filter(Boolean));
+    const extra = [];
+    for (const line of right.split('\n')) {
+        const key = norm(line);
+        if (!key || seen.has(key)) continue;
+        seen.add(key);
+        extra.push(line.replace(/\s+$/, ''));
+    }
+    const head = left.replace(/\s+$/, '');
+    return extra.length ? `${head}\n${extra.join('\n')}` : head;
+}
+
+/**
+ * 把同一批次里**名字归一化后相同**的条目合并成一条（跨段同一对象的自动合并）。
+ *
+ * 为什么只认同名、不认同关键词：世界书的关键词回答的是"什么时候该被触发"，
+ * 天然会重叠（两个角色都有「师父」、两把武器都有「剑」）。按关键词合并会把两个
+ * **不同对象**揉成一条，而这种错误用户几乎看不出来。关键词撞车仍旧留给人判
+ * （`classifyAgainstExisting` 的 `conflict` + 用户选新增/跳过）。
+ *
+ * 合并后保留**首次出现**那条的位置与 order/position 等字段，只改三样：
+ * 内容（按行去重拼接）、关键词（并集）、常驻（任一段标了常驻就算常驻 —— 两段里有一段
+ * 认定它是全局铁律，合起来仍然是）。条目数会变少，所以调用方必须把 `merges` 讲给用户
+ * 听（预览里的「合并 N」+ 一条提示），不能静默少掉一行。
+ *
+ * @param {object[]|object} entries buildBook 产出的条目（数组或 uid 键字典）
+ * @returns {{entries: object[], merges: {title: string, count: number, titles: string[], chars: number}[]}}
+ */
+export function mergeBatchEntries(entries) {
+    const list = entriesOf(entries);
+    const keep = [];
+    const byName = new Map();
+    for (const entry of list) {
+        const name = normalizeEntryName(entryTitle(entry));
+        // 名字为空（注释和关键词都没有）：没有可靠的身份，一律不合并
+        if (!name) { keep.push(entry); continue; }
+        const hit = byName.get(name);
+        if (!hit) {
+            byName.set(name, { entry, titles: [entryTitle(entry)], count: 1 });
+            keep.push(entry);
+            continue;
+        }
+        const target = hit.entry;
+        target.content = mergeEntryContent(target.content, entry.content);
+        target.key = unionKeys(target.key, entry.key);
+        if (Array.isArray(entry.keysecondary) && entry.keysecondary.length) {
+            target.keysecondary = unionKeys(target.keysecondary, entry.keysecondary);
+        }
+        if (entry.constant) target.constant = true;
+        hit.count += 1;
+        hit.titles.push(entryTitle(entry));
+    }
+    const merges = [];
+    for (const hit of byName.values()) {
+        if (hit.count < 2) continue;
+        merges.push({ title: hit.titles[0], count: hit.count, titles: [...hit.titles], chars: charLength(hit.entry.content) });
+    }
+    return { entries: keep, merges };
+}
+
+/**
+ * 合并结果的说明文案（给状态栏/预览用）。没有任何合并时返回空串。
+ * 点名的组数有上限：20 组合并逐条念出来就是噪音，用户要看的是"有没有被吃掉内容"。
+ * @param {object[]} merges `mergeBatchEntries().merges`
+ * @param {{limit?: number}} [opts] 最多点名几组（默认 3）
+ * @returns {string}
+ */
+export function describeBatchMerges(merges, opts = {}) {
+    const list = Array.isArray(merges) ? merges.filter(m => m && m.count >= 2) : [];
+    if (!list.length) return '';
+    const limit = opts.limit ?? 3;
+    const parts = list.slice(0, limit).map(m => `「${m.title}」出现 ${m.count} 次`);
+    const more = list.length > limit ? ` 等 ${list.length} 组` : '';
+    return `本批次里 ${parts.join('、')}${more}，是同一个对象，已自动合并成 ${list.length} 条`
+        + '（内容按行去重拼接、关键词取并集）；不想合并可以关掉「跨段同名条目合并」，再点一次「生成条目」。';
 }

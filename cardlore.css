@@ -472,6 +472,19 @@
 .cardlore_wb_tag_upd { background: rgba(70, 130, 220, 0.24); color: #8ab4f8; cursor: help; }
 .cardlore_wb_tag_conf { background: rgba(230, 170, 40, 0.24); color: #eec357; cursor: help; }
 
+/* 「跨段同名条目合并」并出来的那一条：条目数会因此变少，必须显式标出来 */
+.cardlore_wb_merge_badge {
+    display: inline-block;
+    padding: 0 5px;
+    border-radius: 4px;
+    font-size: 0.82em;
+    margin-right: 4px;
+    background: rgba(150, 110, 220, 0.26);
+    color: #c3a6f5;
+    white-space: nowrap;
+    cursor: help;
+}
+
 .cardlore_wb_mode {
     font-size: 0.82em;
     max-width: 8.5em;
@@ -557,6 +570,22 @@
     resize: vertical;
     font-family: var(--monoFontFamily, monospace);
     font-size: 0.85em;
+}
+
+/* 风格样例：比提示词矮一点（它是可选的一段短参考，不该看起来像第二个主输入框） */
+.cardlore_ai_style {
+    min-height: 72px;
+    resize: vertical;
+}
+
+/* 「精简卡面」勾选框：整行铺开，长中文标签在窄屏也不挤
+   （选择器要压过上面那条 `.cardlore_ai_settings_body label { white-space: nowrap }`） */
+.cardlore_ai_settings_body .cardlore_ai_lean_label {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    white-space: normal;
+    line-height: 1.5;
 }
 
 /* AI 预设方案 */
@@ -1268,6 +1297,7 @@
 .cardlore_input,
 .cardlore_expand_input,
 .cardlore_ai_prompt,
+.cardlore_ai_style,
 .cardlore_block {
     scrollbar-width: thin;
     scrollbar-color: rgba(127, 127, 127, 0.5) transparent;
@@ -1279,6 +1309,7 @@
 .cardlore_input::-webkit-scrollbar,
 .cardlore_expand_input::-webkit-scrollbar,
 .cardlore_ai_prompt::-webkit-scrollbar,
+.cardlore_ai_style::-webkit-scrollbar,
 .cardlore_block::-webkit-scrollbar {
     width: 6px;
     height: 6px;
@@ -1290,6 +1321,7 @@
 .cardlore_input::-webkit-scrollbar-track,
 .cardlore_expand_input::-webkit-scrollbar-track,
 .cardlore_ai_prompt::-webkit-scrollbar-track,
+.cardlore_ai_style::-webkit-scrollbar-track,
 .cardlore_block::-webkit-scrollbar-track {
     background: transparent;
 }
@@ -1302,6 +1334,7 @@
 .cardlore_input::-webkit-scrollbar-thumb,
 .cardlore_expand_input::-webkit-scrollbar-thumb,
 .cardlore_ai_prompt::-webkit-scrollbar-thumb,
+.cardlore_ai_style::-webkit-scrollbar-thumb,
 .cardlore_block::-webkit-scrollbar-thumb {
     background: rgba(127, 127, 127, 0.5);
     border-radius: 3px;
@@ -1313,6 +1346,7 @@
 .cardlore_input::-webkit-scrollbar-thumb:hover,
 .cardlore_expand_input::-webkit-scrollbar-thumb:hover,
 .cardlore_ai_prompt::-webkit-scrollbar-thumb:hover,
+.cardlore_ai_style::-webkit-scrollbar-thumb:hover,
 .cardlore_block::-webkit-scrollbar-thumb:hover {
     background: rgba(127, 127, 127, 0.75);
 }

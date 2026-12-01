@@ -34,6 +34,8 @@ import {
     worldbookDigest,
     validateBookName,
     findExistingBookName,
+    mergeBatchEntries,
+    describeBatchMerges,
 } from './src/worldbook.js';
 // index.js 在 .../public/scripts/extensions/third-party/<插件>/ 下：三级上溯到 public/scripts（与上面的 openai.js 同级）
 import { loadWorldInfo, updateWorldInfoList, world_names } from '../../../world-info.js';
@@ -48,6 +50,7 @@ import {
     stripCodeFence,
     isFaithfulConversion,
     retentionRatio,
+    toneDriftReport,
     MIN_RETENTION,
     REPAIR_SYSTEM_SUFFIX,
     EMPTY_OUTPUT_SUFFIX,
@@ -71,6 +74,11 @@ const DEFAULT_SETTINGS = {
     /** 世界书补充：是否把「现有条目目录」发给模型用于去重（默认开，多消耗输入 token，只提示不拦截） */
     wbDedupe: true,
     /**
+     * 世界书补充：同一批次里出现两次的**同名**条目是否自动合并成一条（默认开）。
+     * 只认同名 —— 按关键词合并会把两个不同对象揉成一条，那种错误用户看不出来。
+     */
+    wbBatchMerge: true,
+    /**
      * 上一次成功创建的东西（`{charName, avatar, bookName, at}`，见 src/residue.js）。
      * 只用来在下次动手之前提醒"上一版还在"，不做任何自动删除 —— 删卡删书必须用户自己决定。
      */
@@ -91,6 +99,10 @@ const DEFAULT_AI_SETTINGS = {
     promptSuperseded: '',
     /** 调用方式：'st' = 直接使用 ST「API 连接」（免填 Key）；'custom' = 用下面填写的自定义接口 */
     apiMode: '',
+    /** 精简卡面：只改落点（细节移进世界书条目），不删内容 —— 条款见 aiprompt.js 的 LEAN_CARD_SUFFIX */
+    leanCard: false,
+    /** 风格样例：一段语体参考（只学语气，不学内容），随 user 层发送，可为空 */
+    styleSample: '',
 };
 
 /** 「默认方案」名称：直接使用 ST「API 连接」里的模型与额度 */
@@ -424,6 +436,12 @@ function openPopup() {
                             </div>
                             <label for="cardlore_ai_prompt">提示词（AI 适配格式用，可自行修改）</label>
                             <textarea id="cardlore_ai_prompt" class="text_pole cardlore_ai_prompt"></textarea>
+                            <label class="checkbox_label cardlore_ai_lean_label" for="cardlore_ai_lean" title="只改落点、不删内容：卡面只留身份/性格/说话方式/场景锚点，其余细节整段移进世界书条目">
+                                <input type="checkbox" id="cardlore_ai_lean">
+                                <span>精简卡面（细节落世界书，卡面只留「演这个角色必须知道的」）</span>
+                            </label>
+                            <label for="cardlore_ai_style">风格样例（可选：贴一段想要的口吻，只学语气，不学内容）</label>
+                            <textarea id="cardlore_ai_style" class="text_pole cardlore_ai_style" placeholder="例：贴两三句某种语体的原文，转换结果照这个声口写（可以为空）"></textarea>
                             <div class="cardlore_toolbar">
                                 <div id="cardlore_ai_save" class="menu_button">保存设置</div>
                                 <div id="cardlore_ai_reset" class="menu_button">重置默认提示词</div>
@@ -453,6 +471,12 @@ function openPopup() {
                                     <span>参考现有条目去重</span>
                                 </label>
                                 <a id="cardlore_wb_digest" class="cardlore_wb_link" href="javascript:void(0)">查看目录预览</a>
+                            </div>
+                            <div class="cardlore_wb_row">
+                                <label class="checkbox_label cardlore_wb_merge_label" for="cardlore_wb_merge" title="同一批次里出现两次的同名条目并成一条：内容按行去重拼接、关键词取并集。只认同名 —— 按关键词合并会把两个不同对象揉成一条">
+                                    <input type="checkbox" id="cardlore_wb_merge">
+                                    <span>跨段同名条目合并</span>
+                                </label>
                             </div>
                             <div id="cardlore_wb_hint" class="cardlore_wb_hint"></div>
                             <div id="cardlore_wb_digest_box" class="cardlore_wb_digest" style="display:none;"></div>
@@ -536,6 +560,28 @@ function openPopup() {
             updateWbHint();
             if ($('#cardlore_wb_digest_box').is(':visible')) renderWbDigestPreview();
         });
+    // 跨段同名条目合并：切换后就地重算预览（预览是按上一次的开关算出来的，
+    // 让用户"再点一次生成条目"既费 token 又容易被忘记 —— 模型输出还在 wbResult.rawText 里）
+    $('#cardlore_wb_merge')
+        .prop('checked', wbSettings.wbBatchMerge !== false)
+        .on('change', function () {
+            const on = $(this).prop('checked');
+            wbSettings.wbBatchMerge = on;
+            saveSettingsDebounced();
+            if (!wbResult?.rawText) {
+                setStatus(on
+                    ? '已开启「跨段同名条目合并」：同一批次里的同名条目会并成一条（下次「生成条目」生效）。'
+                    : '已关闭「跨段同名条目合并」：同名条目不再自动并，会标成「冲突」由你选。（下次「生成条目」生效）', 'info');
+                return;
+            }
+            const rebuilt = buildExtractedEntries(wbResult.rawText, wbResult.material);
+            if (rebuilt.error) { setStatus(rebuilt.error, 'error'); return; }
+            wbResult = { ...wbResult, ...rebuilt };
+            renderWbPreview();
+            setStatus(on
+                ? `已开启「跨段同名条目合并」：${describeBatchMerges(rebuilt.merges) || '本次条目不涉及同名合并。'}`
+                : '已关闭「跨段同名条目合并」：同名条目不再自动并，标成「冲突」的那几条要你自己选新增或跳过。', 'info');
+        });
     $('#cardlore_wb_select').on('change', () => { wbLoadTarget(); });
     // 新书名：边输边提示（空名字/非法字符/重名都在提示里说，不必等到点按钮才报错）
     $('#cardlore_wb_newname').on('input', () => { updateWbHint(); });
@@ -585,6 +631,18 @@ function openPopup() {
     $('#cardlore_ai_key').val(ai.apiKey);
     $('#cardlore_ai_model').val(ai.model);
     $('#cardlore_ai_prompt').val(ai.prompt);
+    $('#cardlore_ai_style').val(ai.styleSample || '');
+    $('#cardlore_ai_lean')
+        .prop('checked', Boolean(ai.leanCard))
+        .on('change', function () {
+            const on = $(this).prop('checked');
+            extension_settings[MODULE_NAME].ai.leanCard = on;
+            saveSettingsDebounced();
+            // 立刻说清"瘦身 ≠ 删内容"：用户最怕的就是细节被丢掉，而这里恰好不丢
+            setStatus(on
+                ? '已开启「精简卡面」：内容一行不少，只是把背景/势力/数值等细节从卡面移进世界书条目（下次「AI 适配」生效）。'
+                : '已关闭「精简卡面」：卡面恢复原来的饱满写法（下次「AI 适配」生效）。', 'info');
+        });
     $('#cardlore_ai_toggle').on('click', () => $('#cardlore_ai_settings_body').slideToggle(200));
     $('#cardlore_ai_save').on('click', saveAiSettings);
     $('#cardlore_ai_reset').on('click', resetAiPrompt);
@@ -1137,6 +1195,8 @@ function onAiConvert() {
             if (res.nameFixed) notes.push(`「名称」已按素材卡名校正为「${res.nameFixed.to}」`);
             if (res.nameWarning) notes.push(res.nameWarning);
             if (res.lowRetention) notes.push(`输出与素材文字重合度偏低（${(res.retention * 100).toFixed(0)}%），可能改写过多，请核对`);
+            // 语气漂移只进这条提示（状态栏 + 解析预览上方），不拦、不重试
+            if (res.tone?.note) notes.push(res.tone.note);
             const noteText = notes.length ? `（${notes.join('；')}）` : '';
             // 解析状态会紧接着覆盖状态栏，这里把「AI 适配」来源交给 onParse 一并显示，避免信息一闪而过
             lastAiNote = `AI 适配完成（${via}${merge}）${noteText}。`;
@@ -1183,6 +1243,9 @@ function onAiConvert() {
 async function aiConvert(rawText, ai, useSt, signal = null, onProgress = () => { }) {
     const promptText = ai.prompt || DEFAULT_AI_PROMPT;
     const send = (msgs) => (useSt ? aiConvertViaSt(msgs, signal) : aiConvertDirect(msgs, ai, signal));
+    // 两个可选开关都只作用于本次请求：精简卡面 = system 层追加条款；风格样例 = user 层一段语体参考。
+    // 它们都不改 `ai.prompt` 本体 —— 否则「重置默认提示词」会被这两个开关污染。
+    const msgOpts = { leanCard: Boolean(ai.leanCard), styleSample: ai.styleSample || '' };
 
     let text = '';
     let truncatedSignal = false;
@@ -1196,7 +1259,7 @@ async function aiConvert(rawText, ai, useSt, signal = null, onProgress = () => {
             ? promptText
             : `${promptText}\n\n${text.trim() ? REPAIR_SYSTEM_SUFFIX : EMPTY_OUTPUT_SUFFIX}`;
         onProgress({ phase: 'attempt', attempt });
-        const res = await send(buildAiMessages(sys, rawText));
+        const res = await send(buildAiMessages(sys, rawText, msgOpts));
         onProgress({ phase: 'received', attempt, chars: res.content.length });
         if (res.content.trim()) {
             const before = text;
@@ -1224,7 +1287,7 @@ async function aiConvert(rawText, ai, useSt, signal = null, onProgress = () => {
         onProgress({ phase: 'continue' });
         try {
             const msgs = [
-                ...buildAiMessages(promptText, rawText),
+                ...buildAiMessages(promptText, rawText, msgOpts),
                 { role: 'assistant', content: text },
                 { role: 'user', content: CONTINUE_INSTRUCTION },
             ];
@@ -1264,6 +1327,8 @@ async function aiConvert(rawText, ai, useSt, signal = null, onProgress = () => {
         guardPassed: isConversionOutput(text),
         retention,
         lowRetention: retention < MIN_RETENTION,
+        // 语气漂移：**只提示**（进状态栏的 notes），不参与重试、不进 collectErrors（红线 17）
+        tone: toneDriftReport(rawText, text),
         repaired,
         continued,
         nameFixed,
@@ -1391,12 +1456,19 @@ function saveAiSettings() {
     settings.ai.apiKey = String($('#cardlore_ai_key').val() || '').trim();
     settings.ai.model = String($('#cardlore_ai_model').val() || '').trim();
     settings.ai.prompt = String($('#cardlore_ai_prompt').val() || '');
+    settings.ai.leanCard = $('#cardlore_ai_lean').prop('checked');
+    settings.ai.styleSample = String($('#cardlore_ai_style').val() || '');
     // 恢复回来的副本一旦被保存进 prompt，副本本身就没用了（再点一次「恢复」只会把之后的修改冲掉）
     const consumed = consumeRestoredPrompt(settings.ai);
     renderRestorePromptButton();
     saveSettingsDebounced();
     const st = stConnectionInfo();
-    const extra = consumed ? '（「恢复上次的提示词」的副本已随本次保存归档）' : '';
+    const extras = [];
+    if (consumed) extras.push('「恢复上次的提示词」的副本已随本次保存归档');
+    if (settings.ai.leanCard) extras.push('「精简卡面」已开启');
+    // 风格样例是逐次发送的额外内容：说清它每次都占输入 token，别让人以为存一次只算一次
+    if (settings.ai.styleSample.trim()) extras.push(`风格样例 ${settings.ai.styleSample.length} 字会随每次「AI 适配」一起发送`);
+    const extra = extras.length ? `（${extras.join('；')}）` : '';
     setStatus(settings.ai.apiMode === 'st'
         ? `AI 设置已保存（调用方式：使用 ST 当前连接${st.ok ? ` · ${st.label} · ${st.model}` : ''}）。${extra}`
         : `AI 设置已保存（调用方式：自定义接口）。${extra}`, 'info');
@@ -1506,7 +1578,7 @@ let uiBusy = false;
 function setBusy(busy, text) {
     const cancellable = Boolean(busy) && Boolean(aiAbort);
     uiBusy = Boolean(busy);
-    $('#cardlore_parse, #cardlore_apply, #cardlore_export, #cardlore_clear, #cardlore_expand, #cardlore_expand_parse, #cardlore_expand_close, #cardlore_import_material, #cardlore_import_add, #cardlore_import_clear, #cardlore_wb_run, #cardlore_wb_apply, #cardlore_wb_clear, #cardlore_wb_refresh, #cardlore_wb_select, #cardlore_wb_dedupe, #cardlore_wb_newname').prop('disabled', busy).toggleClass('disabled', busy);
+    $('#cardlore_parse, #cardlore_apply, #cardlore_export, #cardlore_clear, #cardlore_expand, #cardlore_expand_parse, #cardlore_expand_close, #cardlore_import_material, #cardlore_import_add, #cardlore_import_clear, #cardlore_wb_run, #cardlore_wb_apply, #cardlore_wb_clear, #cardlore_wb_refresh, #cardlore_wb_select, #cardlore_wb_dedupe, #cardlore_wb_merge, #cardlore_wb_newname').prop('disabled', busy).toggleClass('disabled', busy);
     // 「AI 适配」在**可中断**时必须保持可点 —— 它就是取消键；不可中断的阶段（写盘）照旧禁用。
     // 点了没用的按钮比没有按钮更糟，所以两种状态分得很清楚。
     $('#cardlore_ai').prop('disabled', busy && !cancellable).toggleClass('disabled', busy && !cancellable);
@@ -1743,7 +1815,7 @@ async function aiExtract({ material, ai, useSt, signal, reference = '', onProgre
 
 /**
  * 把模型输出变成可勾选的条目列表（本地判定动作，不交给模型）。
- * @returns {{error?: string, items?: object[], notes?: string[], warnings?: object[]}}
+ * @returns {{error?: string, items?: object[], notes?: string[], warnings?: object[], merges?: object[]}}
  */
 function buildExtractedEntries(text, material) {
     // 「操作：新增/更新」不是 ST 字段，先抽掉，否则 parser 会把它当未知字段报警告
@@ -1758,11 +1830,21 @@ function buildExtractedEntries(text, material) {
         return { error: `抽取结果有 ${world.errors.length} 处结构错误（首个：${world.errors[0]}），世界书没有任何改动。可直接重试，让模型按结构重写一次。` };
     }
 
-    const entries = entriesOf(world.book.entries);
+    // ① 先并掉**同一批次内同名**的条目（同一个对象在长素材里被抽了两遍），
+    //    ② 再拿并完之后的结果去跟已有条目比 —— 否则两段同名条目会先各自被标成「冲突」，
+    //    用户得手动选两遍，而本质上它们就是一条。
+    //    顺序不能反：体检（内容偏长/疑似编造）也要在合并**之后**做，否则两段各 400 字都不报警，
+    //    并起来 800 字却没人提示。
+    const rawEntries = entriesOf(world.book.entries);
+    const merged = wbBatchMergeOn() ? mergeBatchEntries(rawEntries) : { entries: rawEntries, merges: [] };
+    const entries = merged.entries;
     const plans = classifyAgainstExisting(entries, wbSnapshot?.entries ?? {});
-    const diagnostics = extractionWarnings(world.book, material);
+    const diagnostics = extractionWarnings(entries, material);
     const byUid = new Map(diagnostics.map(d => [String(d.uid), d]));
+    const mergedCount = new Map(merged.merges.map(m => [m.title, m.count]));
     const notes = [];
+    const mergeNote = describeBatchMerges(merged.merges);
+    if (mergeNote) notes.push(mergeNote);
 
     const items = entries.map((entry, i) => {
         const plan = plans[i] ?? { action: 'new', why: '', matchedUid: null, matchedTitle: '' };
@@ -1778,9 +1860,21 @@ function buildExtractedEntries(text, material) {
         const mode = action === 'new' ? 'add' : action === 'update' ? 'replace' : 'skip';
         // 安全默认：新增默认勾选（高疑编造的除外）；更新要覆盖旧内容、冲突要人判断，都不默认勾
         const checked = action === 'new' && warn?.severity !== 'high';
-        return { entry, action, mode, checked, why: plan.why, matchedUid: plan.matchedUid, matchedTitle: plan.matchedTitle, warning: warn, aiOp };
+        return {
+            entry, action, mode, checked, why: plan.why, matchedUid: plan.matchedUid, matchedTitle: plan.matchedTitle,
+            warning: warn, aiOp,
+            // >1 表示这一条是几段同名条目并出来的：预览里要显式标出来，不能让条目数莫名变少
+            mergedCount: mergedCount.get(entryTitle(entry)) ?? 1,
+        };
     });
-    return { items, notes, warnings: diagnostics };
+    return { items, notes, warnings: diagnostics, merges: merged.merges };
+}
+
+/** 「跨段同名条目合并」开关的当前值（DOM 拿不到时退回设置值，默认开） */
+function wbBatchMergeOn() {
+    const $box = $('#cardlore_wb_merge');
+    if ($box.length) return $box.prop('checked');
+    return extension_settings[MODULE_NAME]?.wbBatchMerge !== false;
 }
 
 /** 选中动作的下拉项（冲突没有目标条目，只能「新增」或「跳过」） */
@@ -1802,10 +1896,17 @@ function renderWbPreview() {
             const how = it.why === 'comment' ? '同名' : '同关键词';
             return `<span class="cardlore_wb_tag cardlore_wb_tag_upd" title="命中${how}：${escapeHtml(it.matchedTitle || '')}">更新</span>`;
         }
-        if (it.action === 'conflict') return `<span class="cardlore_wb_tag cardlore_wb_tag_conf" title="本批次内有两条条目撞了名字或关键词">冲突</span>`;
+        if (it.action === 'conflict') {
+            return '<span class="cardlore_wb_tag cardlore_wb_tag_conf" title="本批次内有两条条目撞了关键词，但名字不同 —— 不同对象常共用关键词，所以不敢自动合并，由你判断">冲突</span>';
+        }
         if (it.action === 'skip') return '<span class="cardlore_wb_tag">跳过</span>';
         return '<span class="cardlore_wb_tag cardlore_wb_tag_new">新增</span>';
     };
+
+    /** 几段同名条目并出来的那一条要显式标出来：条目数莫名变少比重复更可疑 */
+    const mergeBadge = (it) => (it.mergedCount > 1
+        ? `<span class="cardlore_wb_merge_badge" title="本批次里有 ${it.mergedCount} 条同名条目，已并成这一条：内容按行去重拼接、关键词取并集">合并 ${it.mergedCount}</span>`
+        : '');
 
     const rows = items.map((it, i) => {
         const title = entryTitle(it.entry);
@@ -1814,7 +1915,7 @@ function renderWbPreview() {
         const shown = escapeHtml(content).slice(0, 180) + (content.length > 180 ? '…' : '');
         return `<tr class="${it.warning?.severity === 'high' ? 'cardlore_wb_row_high' : ''}">
             <td><input type="checkbox" class="cardlore_wb_pick" data-i="${i}"${it.checked ? ' checked' : ''}></td>
-            <td>${tag(it)}<select class="cardlore_wb_mode" data-i="${i}">${wbModeOptions(it.mode, it.action)}</select></td>
+            <td>${tag(it)}${mergeBadge(it)}<select class="cardlore_wb_mode" data-i="${i}">${wbModeOptions(it.mode, it.action)}</select></td>
             <td>${escapeHtml(title)}</td>
             <td>${escapeHtml(keys)}</td>
             <td>${shown}</td>
@@ -1921,6 +2022,8 @@ async function onWbRun() {
         wbResult = {
             ...built,
             material,
+            // 留住模型原文：切换「跨段同名条目合并」时能在本地重算预览，不必再花一次请求
+            rawText: res.text,
             ref,
             newBook: isNewBook,
             via: useSt ? `ST「API 连接」· ${st.model}` : `自定义接口 · ${ai.model}`,
@@ -1934,6 +2037,7 @@ async function onWbRun() {
         }
         renderWbPreview();
         const bits = [`抽取完成：${built.items.length} 条条目`];
+        if (built.merges?.length) bits.push(`${built.merges.length} 组同名条目已合并（见预览里的「合并 N」）`);
         if (built.warnings?.length) bits.push(`${built.warnings.length} 条提示`);
         if (constantWarn) bits.push('目标书常驻条目较多（见上方提示）');
         if (newBookWarn) bits.push('新书的常驻条目较多（见上方提示）');
