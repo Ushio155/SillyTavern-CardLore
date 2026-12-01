@@ -296,6 +296,141 @@
     opacity: 0.85;
 }
 
+/* 世界书补充：折叠区（默认收起，避免把主流程的版面挤走） */
+.cardlore_wb {
+    border: 1px solid rgba(128, 128, 128, 0.22);
+    border-radius: 8px;
+    margin: 8px 0;
+    overflow: hidden;
+    flex: 0 0 auto;
+}
+
+.cardlore_wb_toggle {
+    padding: 7px 10px;
+    cursor: pointer;
+    font-size: 0.9em;
+    font-weight: 600;
+    background: rgba(128, 128, 128, 0.1);
+    user-select: none;
+}
+
+.cardlore_wb_toggle:hover { background: rgba(128, 128, 128, 0.18); }
+
+.cardlore_wb_body {
+    padding: 8px 10px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.cardlore_wb_row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    font-size: 0.86em;
+}
+
+.cardlore_wb_row > label:first-child { white-space: nowrap; opacity: 0.85; }
+
+.cardlore_wb_select {
+    flex: 1 1 180px;
+    min-width: 120px;
+}
+
+.cardlore_wb_refresh { flex: 0 0 auto; font-size: 0.9em; }
+
+.cardlore_wb_book {
+    font-size: 0.82em;
+    opacity: 0.8;
+}
+
+/* 常驻条目成本提示：黄色，但只是提示 —— 绝不阻断写入 */
+.cardlore_wb_warn {
+    padding: 5px 9px;
+    border-radius: 6px;
+    border-left: 3px solid #e6aa28;
+    background: rgba(230, 170, 40, 0.14);
+    color: #eec357;
+    font-size: 0.8em;
+    line-height: 1.45;
+}
+
+.cardlore_wb_dedupe_label { display: flex; align-items: center; gap: 6px; cursor: pointer; }
+
+.cardlore_wb_link { font-size: 0.82em; opacity: 0.85; }
+
+.cardlore_wb_hint {
+    font-size: 0.78em;
+    line-height: 1.45;
+    opacity: 0.78;
+    word-break: break-word;
+}
+
+/* 目录预览：不设 max-height/overflow —— 内部滚动条要额外的 ::-webkit-scrollbar 规则，
+   而检查脚本 (check-css-scrollbar.mjs) 会盯着这一点，没必要给自己找麻烦。
+   显示/隐藏由内联 style 控制（HTML 里默认 display:none），不要在这里写 display:none：
+   jQuery 的 show() 对「样式表里 display:none」的元素会绕一圈，容易和 .is(':visible') 判断打架。 */
+.cardlore_wb_digest_head {
+    font-size: 0.78em;
+    opacity: 0.8;
+    margin-bottom: 4px;
+}
+
+.cardlore_wb_digest_list {
+    margin: 0 0 0 1.1em;
+    padding: 0;
+    font-size: 0.78em;
+    line-height: 1.5;
+    word-break: break-word;
+    list-style: disc;
+}
+
+.cardlore_wb_tools {
+    display: flex;
+    gap: 6px;
+    flex-wrap: wrap;
+    margin-top: 2px;
+}
+
+.cardlore_wb_tools .menu_button { font-size: 0.86em; }
+
+.cardlore_wb_preview { font-size: 0.86em; }
+
+.cardlore_wb_preview_meta {
+    font-size: 0.8em;
+    opacity: 0.8;
+    margin: 2px 0 6px;
+    line-height: 1.45;
+}
+
+.cardlore_wb_table td, .cardlore_wb_table th { vertical-align: top; }
+
+.cardlore_wb_tag {
+    display: inline-block;
+    padding: 0 5px;
+    border-radius: 4px;
+    font-size: 0.82em;
+    margin-right: 4px;
+    background: rgba(128, 128, 128, 0.2);
+    white-space: nowrap;
+}
+
+.cardlore_wb_tag_new { background: rgba(70, 170, 90, 0.24); color: #7fd69a; }
+.cardlore_wb_tag_upd { background: rgba(70, 130, 220, 0.24); color: #8ab4f8; cursor: help; }
+.cardlore_wb_tag_conf { background: rgba(230, 170, 40, 0.24); color: #eec357; cursor: help; }
+
+.cardlore_wb_mode {
+    font-size: 0.82em;
+    max-width: 8.5em;
+    margin-top: 2px;
+}
+
+/* 疑似编造（反幻觉守卫命中）：整行淡红，默认不勾选 */
+.cardlore_wb_row_high > td { background: rgba(230, 60, 60, 0.08); }
+
+.cardlore_wb_warn_high { color: #ff8a8a; }
+
 /* AI 适配设置区 */
 .cardlore_ai_settings {
     border: 1px solid rgba(128, 128, 128, 0.2);

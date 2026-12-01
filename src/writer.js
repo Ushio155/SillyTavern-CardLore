@@ -10,7 +10,8 @@
  *     不触碰 create_save/DOM，天然规避「编辑模式 vs 新建模式」状态问题。
  */
 import { getRequestHeaders, name1, getCharacters } from '../../../../../script.js';
-import { saveWorldInfo, updateWorldInfoList, getFreeWorldName, deleteWorldInfo } from '../../../../world-info.js';
+import { saveWorldInfo, updateWorldInfoList, getFreeWorldName, deleteWorldInfo, loadWorldInfo, createWorldInfoEntry } from '../../../../world-info.js';
+import { mergeEntryUpdate, fingerprintWorldbook } from './worldbook.js';
 
 /**
  * @param {object} params
@@ -85,6 +86,75 @@ export async function applyToST({ createSave, cardData, worldBook, settings, onP
         }
         throw err;
     }
+}
+
+/**
+ * 「世界书补充」：把预览里勾选的条目写进**已有**世界书（不新建卡、不新建书）。
+ *
+ * 与 applyToST 的关键差别：
+ *  - 不建新书 ⇒ 不需要回滚（写失败时旧书还是旧的，saveWorldInfo 是整本一次写入）
+ *  - 用 loadWorldInfo 拿到的是 ST 缓存里的**副本**（world-info.js 的 worldInfoCache 是
+ *    cloneOnGet），所以本地改动必须靠 saveWorldInfo 落盘，改完不回写就等于没做
+ *  - uid 一律走 ST 的 createWorldInfoEntry（内部 getFreeWorldEntryUid）；
+ *    **绝不能自己算 max(uid)+1** —— 撞号会静默覆盖一条旧条目
+ *
+ * @param {object} params
+ * @param {string} params.bookName 目标世界书名
+ * @param {{entry: object, action: 'new'|'update', matchedUid: any, mode: 'add'|'replace'|'append'|'skip'}[]} params.items
+ * @param {string} [params.expectedFingerprint] 预览时的书指纹（worldbook.fingerprintWorldbook），用来发现"预览之后被改过"
+ * @param {(msg: string) => void} [params.onProgress]
+ * @returns {Promise<{added: number, updated: number, appended: number, skipped: number, total: number}>}
+ */
+export async function applyEntriesToWorldbook({ bookName, items, expectedFingerprint = '', onProgress = () => { } }) {
+    if (!bookName) throw new Error('没有选择目标世界书');
+    if (!Array.isArray(items) || !items.length) throw new Error('没有要写入的条目');
+
+    const data = await loadWorldInfo(bookName);
+    if (!data || typeof data !== 'object') throw new Error(`读不到世界书「${bookName}」：它可能已被删除或重命名，请刷新列表后重试`);
+    if (!data.entries || typeof data.entries !== 'object') data.entries = {};
+
+    // 全量覆盖写的固有问题：预览之后用户若在 ST 面板里手改过，这里会把改动一起冲掉。
+    // 用指纹兜底（条目数 + 每条 uid/注释/内容长度），不一致就宁可让用户重来一次。
+    if (expectedFingerprint) {
+        const now = fingerprintWorldbook(data.entries);
+        if (now !== expectedFingerprint) {
+            throw new Error('这本世界书在我们预览之后被改动过（条目数或内容变了），为避免覆盖你刚才的手改，已中止写入。请重新点一次「生成条目」再应用');
+        }
+    }
+
+    const counts = { added: 0, updated: 0, appended: 0, skipped: 0, total: items.length };
+    for (const item of items) {
+        const mode = item?.mode ?? (item?.action === 'update' ? 'replace' : 'add');
+        if (!item?.entry || mode === 'skip') { counts.skipped += 1; continue; }
+
+        if (mode === 'replace' || mode === 'append') {
+            const key = String(item.matchedUid);
+            const target = data.entries[key];
+            if (target && typeof target === 'object') {
+                if (mode === 'append') {
+                    target.content = [String(target.content ?? '').trim(), String(item.entry.content ?? '').trim()].filter(Boolean).join('\n\n');
+                    mergeEntryUpdate(target, { key: item.entry.key, keysecondary: item.entry.keysecondary, content: target.content });
+                    counts.appended += 1;
+                } else {
+                    mergeEntryUpdate(target, item.entry);
+                    counts.updated += 1;
+                }
+                continue;
+            }
+            // 目标没了（预览后被删）→ 降级为新增，而不是静默丢掉这条
+            onProgress(`条目「${item.entry.comment || item.entry.key?.[0] || '?'}」的目标条目已不存在，按新增写入`);
+        }
+
+        const created = createWorldInfoEntry(bookName, data);
+        if (!created) { counts.skipped += 1; continue; }
+        Object.assign(created, item.entry, { uid: created.uid });
+        counts.added += 1;
+    }
+
+    onProgress(`写入世界书「${bookName}」…`);
+    await saveWorldInfo(bookName, data, true);
+    await updateWorldInfoList();
+    return counts;
 }
 
 /** 下载 JSON 文件（导出路径） */

@@ -14,11 +14,25 @@ import { extension_settings, getContext } from '../../../extensions.js';
 import { escapeHtml } from '../../../utils.js';
 import { parse } from './src/parser.js';
 import { buildCard, buildBook } from './src/builder.js';
-import { applyToST, downloadJson } from './src/writer.js';
+import { applyToST, downloadJson, applyEntriesToWorldbook } from './src/writer.js';
 import { readSourceFile, isSupportedSourceFile, MAX_SOURCE_FILE_SIZE } from './src/filetext.js';
 import { buildOutputText, collectMissingLines, isFidelityAlarm } from './src/fidelity.js';
-import { classifyInputBudget, SOFT_INPUT_CHARS } from './src/budget.js';
+import { classifyInputBudget, estimateTokens, SOFT_INPUT_CHARS, HARD_INPUT_CHARS } from './src/budget.js';
 import { groupDiagnostics, PREVIEW_GROUP_LIMIT } from './src/diagnostics.js';
+import {
+    entriesOf,
+    entryTitle,
+    entryKeywords,
+    buildReferenceBlock,
+    constantCostWarning,
+    classifyAgainstExisting,
+    stripExtractMeta,
+    extractionWarnings,
+    fingerprintWorldbook,
+    worldbookDigest,
+} from './src/worldbook.js';
+// index.js 在 .../public/scripts/extensions/third-party/<插件>/ 下：三级上溯到 public/scripts（与上面的 openai.js 同级）
+import { loadWorldInfo, updateWorldInfoList, world_names } from '../../../world-info.js';
 import {
     DEFAULT_AI_PROMPT,
     DEFAULT_AI_PROMPT_VERSION,
@@ -35,6 +49,12 @@ import {
     EMPTY_OUTPUT_SUFFIX,
     CONTINUE_INSTRUCTION,
     fixOutputName,
+    DEFAULT_EXTRACT_PROMPT,
+    buildExtractMessages,
+    isEntryOutput,
+    countEntryBlocks,
+    EXTRACT_REPAIR_SUFFIX,
+    EXTRACT_EMPTY_SUFFIX,
 } from './src/aiprompt.js';
 
 const MODULE_NAME = 'CardLore';
@@ -42,6 +62,8 @@ const MODULE_NAME = 'CardLore';
 const DEFAULT_SETTINGS = {
     bookNameSuffix: '的世界书',
     confirmBeforeCreate: true,
+    /** 世界书补充：是否把「现有条目目录」发给模型用于去重（默认开，多消耗输入 token，只提示不拦截） */
+    wbDedupe: true,
 };
 
 /**
@@ -322,6 +344,8 @@ function openPopup() {
         // 「默认方案」展示的是 ST「API 连接」实时状态，每次打开都刷新一遍
         $('#cardlore_ai_presets_body').html(renderPresetsHtml());
         applyAiMode(extension_settings[MODULE_NAME].ai.apiMode === 'custom' ? 'custom' : 'st', { save: false, announce: false });
+        // 世界书列表可能在别处被改过（新建/删除/重命名），每次打开都重新读一遍
+        refreshWorldbookSelect();
         return;
     }
 
@@ -387,6 +411,35 @@ function openPopup() {
                             </div>
                         </div>
                     </div>
+                    <div id="cardlore_wb" class="cardlore_wb">
+                        <div id="cardlore_wb_toggle" class="cardlore_wb_toggle">
+                            <i class="fa-solid fa-book"></i>&nbsp;世界书补充（把素材追加进已有世界书，不新建角色卡）
+                        </div>
+                        <div id="cardlore_wb_body" class="cardlore_wb_body" style="display:none;">
+                            <div class="cardlore_wb_row">
+                                <label for="cardlore_wb_select">目标世界书</label>
+                                <select id="cardlore_wb_select" class="text_pole cardlore_wb_select"></select>
+                                <div id="cardlore_wb_refresh" class="menu_button cardlore_wb_refresh" title="重新读取世界书列表">刷新</div>
+                            </div>
+                            <div id="cardlore_wb_book" class="cardlore_wb_book"></div>
+                            <div id="cardlore_wb_constant" class="cardlore_wb_warn" style="display:none;"></div>
+                            <div class="cardlore_wb_row">
+                                <label class="checkbox_label cardlore_wb_dedupe_label" for="cardlore_wb_dedupe">
+                                    <input type="checkbox" id="cardlore_wb_dedupe">
+                                    <span>参考现有条目去重</span>
+                                </label>
+                                <a id="cardlore_wb_digest" class="cardlore_wb_link" href="javascript:void(0)">查看目录预览</a>
+                            </div>
+                            <div id="cardlore_wb_hint" class="cardlore_wb_hint"></div>
+                            <div id="cardlore_wb_digest_box" class="cardlore_wb_digest" style="display:none;"></div>
+                            <div class="cardlore_wb_tools">
+                                <div id="cardlore_wb_run" class="menu_button menu_button_primary"><i class="fa-solid fa-robot"></i>&nbsp;生成条目</div>
+                                <div id="cardlore_wb_apply" class="menu_button"><i class="fa-solid fa-file-import"></i>&nbsp;应用到世界书</div>
+                                <div id="cardlore_wb_clear" class="menu_button">清空</div>
+                            </div>
+                            <div id="cardlore_wb_preview" class="cardlore_wb_preview"></div>
+                        </div>
+                    </div>
                     <div id="cardlore_status" class="cardlore_status"></div>
                     <div id="cardlore_preview" class="cardlore_preview"></div>
                 </div>
@@ -440,6 +493,40 @@ function openPopup() {
     $('#cardlore_export').on('click', onExport);
     $('#cardlore_clear').on('click', onClearPreview);
     renderAiButton();   // 以脚本为准复位双态按钮（静态 HTML 里也是空闲态，这里只是保证一致）
+
+    // ---- 世界书补充（把素材追加进已有世界书；完全不碰「创建角色卡」那条路径） ----
+    const wbSettings = extension_settings[MODULE_NAME];
+    $('#cardlore_wb_toggle').on('click', () => {
+        const $body = $('#cardlore_wb_body');
+        const willShow = !$body.is(':visible');
+        $body.slideToggle(160);
+        // 展开时强制重读列表：用户很可能刚在 ST 世界书面板里新建/改名了一本书，
+        // 而 world_names 这个内存数组不会自己更新 —— 用旧列表会让人"新建的书选不到"。
+        if (willShow) refreshWorldbookSelect({ reload: true });
+    });
+    $('#cardlore_wb_dedupe')
+        .prop('checked', wbSettings.wbDedupe !== false)
+        .on('change', function () {
+            wbSettings.wbDedupe = $(this).prop('checked');
+            saveSettingsDebounced();
+            updateWbHint();
+            if ($('#cardlore_wb_digest_box').is(':visible')) renderWbDigestPreview();
+        });
+    $('#cardlore_wb_select').on('change', () => { wbLoadTarget(); });
+    $('#cardlore_wb_refresh').on('click', () => refreshWorldbookSelect({ reload: true }));
+    $('#cardlore_wb_digest').on('click', () => {
+        const $box = $('#cardlore_wb_digest_box');
+        if ($box.is(':visible')) { $box.hide(); return; }
+        renderWbDigestPreview();
+        $box.show();
+    });
+    $('#cardlore_wb_run').on('click', onWbRun);
+    $('#cardlore_wb_apply').on('click', onWbApply);
+    $('#cardlore_wb_clear').on('click', () => {
+        wbResult = null;
+        $('#cardlore_wb_preview').empty();
+        setStatus('已清空「世界书补充」的预览（世界书没有任何改动）。', 'info');
+    });
 
     // 展开全屏编辑：打开时同步文本，编辑实时写回主输入框，Esc / 「完成」收起
     const $expandOverlay = $('#cardlore_expand_overlay');
@@ -831,8 +918,11 @@ function combinedInputText() {
  */
 function refreshBudgetHint() {
     const $el = $('#cardlore_budget');
+    const text = combinedInputText();
+    // 世界书补充的「这次会多送多少字目录」也要随输入变化（同一份文本只算一次）
+    updateWbHint(text);
     if (!$el.length) return;
-    const b = classifyInputBudget(combinedInputText());
+    const b = classifyInputBudget(text);
     if (b.level === 'ok') {
         $el.hide().text('').attr('class', 'cardlore_budget');
         return;
@@ -1293,12 +1383,410 @@ function setStatus(text, type = 'info') {
 
 function setBusy(busy, text) {
     const cancellable = Boolean(busy) && Boolean(aiAbort);
-    $('#cardlore_parse, #cardlore_apply, #cardlore_export, #cardlore_clear, #cardlore_expand, #cardlore_expand_parse, #cardlore_expand_close, #cardlore_import_material, #cardlore_import_add, #cardlore_import_clear').prop('disabled', busy).toggleClass('disabled', busy);
+    $('#cardlore_parse, #cardlore_apply, #cardlore_export, #cardlore_clear, #cardlore_expand, #cardlore_expand_parse, #cardlore_expand_close, #cardlore_import_material, #cardlore_import_add, #cardlore_import_clear, #cardlore_wb_run, #cardlore_wb_apply, #cardlore_wb_clear, #cardlore_wb_refresh, #cardlore_wb_select, #cardlore_wb_dedupe').prop('disabled', busy).toggleClass('disabled', busy);
     // 「AI 适配」在**可中断**时必须保持可点 —— 它就是取消键；不可中断的阶段（写盘）照旧禁用。
     // 点了没用的按钮比没有按钮更糟，所以两种状态分得很清楚。
     $('#cardlore_ai').prop('disabled', busy && !cancellable).toggleClass('disabled', busy && !cancellable);
     renderAiButton();
     if (text) setStatus(text, 'info');
+}
+
+/* ---------------- 世界书补充（抽取模式） ---------------- */
+
+/**
+ * 为什么这条路径和「AI 适配」分开：整卡转换的输出与输入近似 1:1，被 8192 token 输出预算卡死；
+ * 抽取只产出"若干条目"，输出体量与素材长度解耦，于是大素材有了真正可行的通道。
+ * 同时它完全不新建角色卡 —— 大卡的正确形态是「卡面只放核心 + 世界书装细节」。
+ */
+let wbTarget = '';
+/** 目标书快照：{ bookName, entries, fingerprint, count } */
+let wbSnapshot = null;
+/** 最近一次抽取结果：{ items, material, ref, via, repaired, notes, warnings } */
+let wbResult = null;
+
+/** 读世界书列表并回填下拉框（世界书可能刚被新建/删除，每次打开弹窗都刷） */
+async function refreshWorldbookSelect({ reload = false } = {}) {
+    const $sel = $('#cardlore_wb_select');
+    if (!$sel.length) return;
+    let names = Array.isArray(world_names) ? world_names.slice() : [];
+    if (reload || !names.length) {
+        try {
+            await updateWorldInfoList();
+        } catch (err) {
+            console.warn('[CardLore] 刷新世界书列表失败', err);
+        }
+        names = Array.isArray(world_names) ? world_names.slice() : [];
+    }
+    const previous = wbTarget || String($sel.val() || '');
+    // 用 jQuery 建 option：世界书名是用户输入，直接拼 HTML 会被引号/尖括号破坏结构
+    $sel.empty().append($('<option>').val('').text('（不指定 · 只生成条目预览，不写入）'));
+    for (const name of names) $sel.append($('<option>').val(name).text(name));
+    if (previous && names.includes(previous)) $sel.val(previous);
+    else { wbTarget = ''; wbSnapshot = null; }
+    await wbLoadTarget();
+}
+
+/** 选中目标书 → 读条目、算常驻告警、刷新目录与开销提示 */
+async function wbLoadTarget() {
+    const name = String($('#cardlore_wb_select').val() || '');
+    wbTarget = name;
+    wbSnapshot = null;
+    wbResult = null;
+    $('#cardlore_wb_preview').empty();
+    $('#cardlore_wb_constant').hide().text('');
+    $('#cardlore_wb_book').text('');
+    if (!name) { updateWbHint(); return; }
+
+    let data = null;
+    try {
+        data = await loadWorldInfo(name);
+    } catch (err) {
+        console.warn('[CardLore] 读取世界书失败', err);
+    }
+    if (!data || !data.entries) {
+        $('#cardlore_wb_book').text(`读不到「${name}」的条目：这本书可能刚被删除或重命名，点「刷新」重试。`);
+        updateWbHint();
+        return;
+    }
+
+    const list = entriesOf(data.entries);
+    wbSnapshot = {
+        bookName: name,
+        entries: data.entries,
+        fingerprint: fingerprintWorldbook(data.entries),
+        count: list.length,
+    };
+    $('#cardlore_wb_book').text(`现有 ${list.length} 条条目${list.length ? '' : '（空书，可以直接补充）'}`);
+
+    // 常驻条目成本：只提示，绝不拦截（有用户就是不在乎这些 token）
+    const warn = constantCostWarning(list);
+    if (warn) {
+        console.warn('[CardLore] ' + warn);
+        $('#cardlore_wb_constant').text(warn).show();
+    }
+    updateWbHint();
+    if ($('#cardlore_wb_digest_box').is(':visible')) renderWbDigestPreview();
+}
+
+/** 「查看目录预览」：让用户看到模型实际会收到什么（只显示前 20 条，避免自己把界面撑死） */
+function renderWbDigestPreview() {
+    const $box = $('#cardlore_wb_digest_box');
+    if (!$box.length) return;
+    const list = entriesOf(wbSnapshot?.entries ?? {});
+    if (!list.length) {
+        $box.text(wbTarget ? '这本书是空的：没有可参考的条目。' : '还没选择目标世界书。');
+        return;
+    }
+    const d = worldbookDigest(list, { maxEntries: 20 });
+    const head = `<div class="cardlore_wb_digest_head">目录预览（模型实际收到的就是这些）：共 ${d.total} 条，这里显示前 ${d.shown} 条${d.hidden ? `，另有 ${d.hidden} 条未显示` : ''}；常驻 ${d.constantCount} 条 / 约 ${d.constantChars} 字</div>`;
+    const rows = d.lines.map(l => `<li>${escapeHtml(l.replace(/^- /, ''))}</li>`).join('');
+    $box.html(`${head}<ul class="cardlore_wb_digest_list">${rows}</ul>`);
+}
+
+/** 去重开销提示：多送多少字、约多少 token、命中几条全文（只提示，不阻断） */
+function updateWbHint(text = null) {
+    const $h = $('#cardlore_wb_hint');
+    if (!$h.length) return;
+    if (!wbSnapshot) {
+        $h.text(wbTarget ? '' : '先选择目标世界书，才知道要参考哪些现有条目。');
+        return;
+    }
+    const material = text ?? combinedInputText();
+    const dedupe = $('#cardlore_wb_dedupe').prop('checked');
+    if (!dedupe) {
+        $h.text('未开启去重：不把现有条目发给模型，最省 token；代价是模型看不到旧内容，可能写出与已有条目重复的条目（本地仍会按同名/同关键词把它标成「更新」，但要你自己决定怎么合并）。');
+        return;
+    }
+    const ref = buildReferenceBlock(wbSnapshot.entries, { material, dedupe: true });
+    if (!ref.total) {
+        $h.text('这本书还是空的：没有可参考的条目，本次输入与不开启去重完全相同。');
+        return;
+    }
+    const baseTokens = estimateTokens(material.length);
+    const extraTokens = estimateTokens(ref.chars);
+    const pct = baseTokens ? Math.round(extraTokens / baseTokens * 100) : 0;
+    $h.text(`将额外发送 ${ref.chars} 字条目目录（约 ${extraTokens} tokens，相当于本次输入的 +${pct}%）：${ref.shown} 条摘要`
+        + (ref.expanded ? `，其中 ${ref.expanded} 条命中关键词给全文` : '')
+        + (ref.truncated ? '，书中条目较多、目录不完整' : '')
+        + '。只影响本次费用，不拦截。');
+}
+
+/** 预演一次：选了书就顺手把「参考块」算出来给状态栏用 */
+function wbReferenceFor(material) {
+    const dedupe = $('#cardlore_wb_dedupe').prop('checked');
+    const entries = wbSnapshot?.entries ?? {};
+    return buildReferenceBlock(entries, { material, dedupe });
+}
+
+/**
+ * 抽取：调模型 → 结构守卫 → 解析成条目 → 本地去重分类 → 渲染预览。
+ * 守卫比整卡转换松一档（要求"至少一个条目块"），但硬失败（抽成了卡、零条目）仍重试。
+ */
+async function aiExtract({ material, ai, useSt, signal, reference = '', onProgress = () => { } }) {
+    const promptText = DEFAULT_EXTRACT_PROMPT;
+    const send = msgs => (useSt ? aiConvertViaSt(msgs, signal) : aiConvertDirect(msgs, ai, signal));
+
+    let best = '';
+    let repaired = false;
+    for (let attempt = 1; attempt <= MAX_AI_ATTEMPTS; attempt++) {
+        const sys = attempt === 1
+            ? promptText
+            : `${promptText}\n\n${best.trim() ? EXTRACT_REPAIR_SUFFIX : EXTRACT_EMPTY_SUFFIX}`;
+        onProgress({ phase: 'attempt', attempt });
+        const res = await send(buildExtractMessages(sys, material, reference));
+        const out = stripCodeFence(String(res.content ?? ''));
+        onProgress({ phase: 'received', attempt, chars: out.length });
+        // 保留"条目块最多"的一份：模型有时后半段跑偏，前半段仍有价值
+        if (countEntryBlocks(out) > countEntryBlocks(best)) best = out;
+        if (isEntryOutput(best)) {
+            repaired = attempt > 1;
+            break;
+        }
+        if (attempt < MAX_AI_ATTEMPTS) {
+            console.warn(`[CardLore] 抽取第 ${attempt} 次输出结构不合格（条目块 ${countEntryBlocks(out)} 个），追加修正层重试`);
+        }
+    }
+    return { text: best, pass: isEntryOutput(best), repaired };
+}
+
+/**
+ * 把模型输出变成可勾选的条目列表（本地判定动作，不交给模型）。
+ * @returns {{error?: string, items?: object[], notes?: string[], warnings?: object[]}}
+ */
+function buildExtractedEntries(text, material) {
+    // 「操作：新增/更新」不是 ST 字段，先抽掉，否则 parser 会把它当未知字段报警告
+    const meta = stripExtractMeta(text);
+    const ast = parse(meta.text);
+    const bookAsts = ast.books.filter(b => b.type === 'world' || b.type === 'embedded');
+    if (!bookAsts.length) {
+        return { error: '模型输出的内容解析不出任何世界书条目：可以直接重试，或换一个更听话的模型。' };
+    }
+    const world = buildBook({ type: 'world', entries: bookAsts.flatMap(b => b.entries) });
+    if (world.errors.length) {
+        return { error: `抽取结果有 ${world.errors.length} 处结构错误（首个：${world.errors[0]}），世界书没有任何改动。可直接重试，让模型按结构重写一次。` };
+    }
+
+    const entries = entriesOf(world.book.entries);
+    const plans = classifyAgainstExisting(entries, wbSnapshot?.entries ?? {});
+    const diagnostics = extractionWarnings(world.book, material);
+    const byUid = new Map(diagnostics.map(d => [String(d.uid), d]));
+    const notes = [];
+
+    const items = entries.map((entry, i) => {
+        const plan = plans[i] ?? { action: 'new', why: '', matchedUid: null, matchedTitle: '' };
+        const warn = byUid.get(String(entry.uid)) ?? null;
+        const aiOp = meta.ops[entryTitle(entry)] ?? '';
+        let action = plan.action;
+        if (aiOp === 'skip') action = 'skip';
+        if (action === 'new' && aiOp === 'update') {
+            notes.push(`模型认为「${entryTitle(entry)}」是在补充已有条目，但本地没找到同名/同关键词的条目，已按新增处理`);
+        }
+        const mode = action === 'new' ? 'add' : action === 'update' ? 'replace' : 'skip';
+        // 安全默认：新增默认勾选（高疑编造的除外）；更新要覆盖旧内容、冲突要人判断，都不默认勾
+        const checked = action === 'new' && warn?.severity !== 'high';
+        return { entry, action, mode, checked, why: plan.why, matchedUid: plan.matchedUid, matchedTitle: plan.matchedTitle, warning: warn, aiOp };
+    });
+    return { items, notes, warnings: diagnostics };
+}
+
+/** 选中动作的下拉项（冲突没有目标条目，只能「新增」或「跳过」） */
+function wbModeOptions(mode, action) {
+    const opts = action === 'conflict'
+        ? [['add', '新增'], ['skip', '跳过']]
+        : [['add', '新增'], ['replace', '替换目标内容'], ['append', '追加到目标末尾'], ['skip', '跳过']];
+    return opts.map(([v, t]) => `<option value="${v}"${v === mode ? ' selected' : ''}>${t}</option>`).join('');
+}
+
+function renderWbPreview() {
+    const $box = $('#cardlore_wb_preview');
+    if (!$box.length) return;
+    if (!wbResult) { $box.empty(); return; }
+    const items = wbResult.items;
+
+    const tag = (it) => {
+        if (it.action === 'update') {
+            const how = it.why === 'comment' ? '同名' : '同关键词';
+            return `<span class="cardlore_wb_tag cardlore_wb_tag_upd" title="命中${how}：${escapeHtml(it.matchedTitle || '')}">更新</span>`;
+        }
+        if (it.action === 'conflict') return `<span class="cardlore_wb_tag cardlore_wb_tag_conf" title="本批次内有两条条目撞了名字或关键词">冲突</span>`;
+        if (it.action === 'skip') return '<span class="cardlore_wb_tag">跳过</span>';
+        return '<span class="cardlore_wb_tag cardlore_wb_tag_new">新增</span>';
+    };
+
+    const rows = items.map((it, i) => {
+        const title = entryTitle(it.entry);
+        const keys = entryKeywords(it.entry).join(' / ') || '(无关键词)';
+        const content = String(it.entry.content ?? '');
+        const shown = escapeHtml(content).slice(0, 180) + (content.length > 180 ? '…' : '');
+        return `<tr class="${it.warning?.severity === 'high' ? 'cardlore_wb_row_high' : ''}">
+            <td><input type="checkbox" class="cardlore_wb_pick" data-i="${i}"${it.checked ? ' checked' : ''}></td>
+            <td>${tag(it)}<select class="cardlore_wb_mode" data-i="${i}">${wbModeOptions(it.mode, it.action)}</select></td>
+            <td>${escapeHtml(title)}</td>
+            <td>${escapeHtml(keys)}</td>
+            <td>${shown}</td>
+        </tr>`;
+    }).join('');
+
+    const countOf = a => items.filter(it => it.action === a).length;
+    const head = `<div class="cardlore_block">
+        <h4>抽取结果：${items.length} 条（新增 ${countOf('new')} · 更新 ${countOf('update')} · 冲突 ${countOf('conflict')}）</h4>
+        <div class="cardlore_wb_preview_meta">来源：${escapeHtml(wbResult.via || '')}${wbResult.repaired ? ' · 首次输出跑偏已自动修正' : ''}${wbResult.ref?.chars ? ` ｜ 去重参考 ${wbResult.ref.chars} 字` : ' ｜ 未开启去重'}。勾选要写入的条目后点「应用到世界书」。</div>
+        <table class="cardlore_table cardlore_wb_table">
+            <thead><tr><th>写入</th><th>判定 / 动作</th><th>条目名</th><th>关键词</th><th>内容（截断）</th></tr></thead>
+            <tbody>${rows}</tbody>
+        </table>
+    </div>`;
+
+    const notes = (wbResult.notes ?? []).map(n => `<li>${escapeHtml(n)}</li>`).join('');
+    const warns = (wbResult.warnings ?? []).map(w => `<li${w.severity === 'high' ? ' class="cardlore_wb_warn_high"' : ''}>${escapeHtml(w.message)}</li>`).join('');
+    const extra = (notes || warns)
+        ? `<div class="cardlore_block cardlore_block_warn"><b>提示（不影响写入，请自行核对）：</b><ul>${notes}${warns}</ul></div>`
+        : '';
+
+    $box.html(head + extra);
+}
+
+async function onWbRun() {
+    const material = combinedInputText();
+    if (!material.trim()) {
+        setStatus('请先粘贴素材（或导入素材文件），再点「生成条目」。', 'warn');
+        return;
+    }
+
+    // 体量：抽取模式的输出与输入解耦（4 万字素材也只产十几条），所以不套用转换模式那套
+    //「超过 1.2 万字要二次确认」；只在硬上限处拒绝，因为那已经超出模型上下文。
+    const budget = classifyInputBudget(material);
+    if (budget.level === 'block') {
+        setStatus(`素材 ${budget.chars} 字（约 ${budget.tokens} tokens）超出单次抽取上限（约 ${HARD_INPUT_CHARS} 字）：请按章节分多次「生成条目」，每次补一部分。`, 'error');
+        return;
+    }
+
+    const ai = extension_settings[MODULE_NAME].ai;
+    const useSt = ai.apiMode !== 'custom';
+    let st = null;
+    if (useSt) {
+        st = stConnectionInfo();
+        if (!st.ok) {
+            setStatus('没读到 ST「API 连接」的模型：请先在 ST 顶部「API 连接」里选好来源与模型，或展开「AI 接口设置」切到「自定义接口」。', 'error');
+            return;
+        }
+    } else {
+        if (!ai.apiUrl) { setStatus('请先配置 AI 接口地址（展开「AI 接口设置」填写并保存）。', 'error'); return; }
+        if (!ai.model) { setStatus('请先填写模型名称（如 gpt-5.4-nano）。', 'error'); return; }
+    }
+
+    if (wbTarget && !wbSnapshot) await wbLoadTarget();
+    const ref = wbReferenceFor(material);
+    const constantWarn = wbSnapshot ? constantCostWarning(entriesOf(wbSnapshot.entries)) : null;
+
+    aiAbort = new AbortController();
+    const signal = aiAbort.signal;
+    renderAiButton();
+    const startedAt = Date.now();
+    let progress = { attempt: 0, chars: 0 };
+    const baseLabel = useSt
+        ? `正在抽取世界书条目（ST「API 连接」· ${st.model}）…（可点「取消」中断）`
+        : '正在抽取世界书条目…（可点「取消」中断）';
+    const renderProgress = () => {
+        const sec = Math.max(0, Math.round((Date.now() - startedAt) / 1000));
+        const bits = [];
+        if (progress.attempt) bits.push(`第 ${progress.attempt}/${MAX_AI_ATTEMPTS} 次尝试`);
+        if (progress.chars) bits.push(`已收 ${progress.chars} 字`);
+        bits.push(`已用 ${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0')}`);
+        setStatus(`${baseLabel}｜${bits.join(' · ')}`, 'info');
+    };
+    let progressTimer = null;
+    try {
+        setBusy(true, baseLabel);
+        progressTimer = setInterval(renderProgress, 1000);
+        renderProgress();
+        const res = await aiExtract({
+            material, ai, useSt, signal,
+            reference: ref.text,
+            onProgress: info => { progress = { ...progress, ...info }; renderProgress(); },
+        });
+        if (!res.pass) {
+            console.warn('[CardLore] 抽取输出未通过结构守卫，模型输出 >>>', res.text);
+            setStatus(`抽取失败：模型输出没有落在「### 条目：」结构内（${res.text.length} 字），素材和世界书都没动，可直接重试或换个模型。`, 'error');
+            toastr.warning('输出结构不合格式，世界书未改动（可直接重试）', 'CardLore AI');
+            return;
+        }
+        const built = buildExtractedEntries(res.text, material);
+        if (built.error) {
+            setStatus(built.error, 'error');
+            toastr.error(built.error, 'CardLore AI');
+            return;
+        }
+        wbResult = {
+            ...built,
+            material,
+            ref,
+            via: useSt ? `ST「API 连接」· ${st.model}` : `自定义接口 · ${ai.model}`,
+            repaired: res.repaired,
+        };
+        renderWbPreview();
+        const bits = [`抽取完成：${built.items.length} 条条目`];
+        if (built.warnings?.length) bits.push(`${built.warnings.length} 条提示`);
+        if (constantWarn) bits.push('目标书常驻条目较多（见上方提示）');
+        setStatus(bits.join('，') + '。勾选后点「应用到世界书」。', 'warn');
+    } catch (err) {
+        if (isAbortError(err)) {
+            console.warn('[CardLore] 抽取被中断', err);
+            setStatus(describeAbortError(err), 'warn');
+            return;
+        }
+        console.error('[CardLore] 抽取失败', err);
+        const tip = useSt ? '' : '（若这个接口不可用，可在「AI 接口设置 → 调用方式」切到「使用 ST 当前连接」）';
+        setStatus(`抽取失败：${err.message || err}${tip}`, 'error');
+        toastr.error(String(err.message || err), 'CardLore AI');
+    } finally {
+        clearInterval(progressTimer);
+        aiAbort = null;
+        renderAiButton();
+        setBusy(false);
+    }
+}
+
+async function onWbApply() {
+    if (!wbResult) { setStatus('请先点「生成条目」，再应用到世界书。', 'warn'); return; }
+    if (!wbTarget || !wbSnapshot) { setStatus('请先选择目标世界书（没有的话先在 ST 的世界书面板里建一本空的）。', 'error'); return; }
+
+    // 从 DOM 读回用户最后的勾选与动作（渲染后用户可能改过）
+    $('#cardlore_wb_preview .cardlore_wb_pick').each(function () {
+        const i = Number($(this).attr('data-i'));
+        if (wbResult.items[i]) wbResult.items[i].checked = $(this).prop('checked');
+    });
+    $('#cardlore_wb_preview .cardlore_wb_mode').each(function () {
+        const i = Number($(this).attr('data-i'));
+        if (wbResult.items[i]) wbResult.items[i].mode = String($(this).val() || 'skip');
+    });
+
+    const picked = wbResult.items.filter(it => it.checked && it.mode !== 'skip');
+    if (!picked.length) {
+        setStatus('没有勾选任何条目：世界书不会改动。', 'warn');
+        return;
+    }
+
+    try {
+        setBusy(true, '正在写入世界书…');
+        const counts = await applyEntriesToWorldbook({
+            bookName: wbTarget,
+            items: picked.map(it => ({ entry: it.entry, action: it.action, matchedUid: it.matchedUid, mode: it.mode })),
+            expectedFingerprint: wbSnapshot.fingerprint,
+            onProgress: msg => setStatus(msg, 'info'),
+        });
+        toastr.success(`世界书「${wbTarget}」已更新：新增 ${counts.added} 条 · 替换 ${counts.updated} 条 · 追加 ${counts.appended} 条`, 'CardLore');
+        setStatus(`✅ 已写入「${wbTarget}」：新增 ${counts.added} / 替换 ${counts.updated} / 追加 ${counts.appended} / 跳过 ${counts.skipped}。`, 'info');
+        wbResult = null;
+        $('#cardlore_wb_preview').empty();
+        await wbLoadTarget();
+    } catch (err) {
+        console.error('[CardLore] 写入世界书失败', err);
+        setStatus(`写入世界书失败：${err.message || err}`, 'error');
+        toastr.error(String(err.message || err), 'CardLore');
+    } finally {
+        setBusy(false);
+    }
 }
 
 /* ---------------- 解析预览 ---------------- */
