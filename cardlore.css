@@ -404,6 +404,17 @@
 
 .cardlore_wb_tools .menu_button { font-size: 0.86em; }
 
+/* ST 的 .menu_button 是 `width: min-content`。中文没有词间空格，它的"最小内容宽度"就是
+   **一个字宽** —— 于是按钮被压成竖排单字。`.cardlore_toolbar` 与 `.cardlore_expand` 早就
+   各自复位过（见 ≤768 段的注释），但世界书补充的按钮不在 `.cardlore_toolbar` 里、也没赶上
+   那几处修复：手机上「生成条目 / 应用到世界书 / 清空」变成三根竖排黑条（用户截图）。
+   复位一次即可，跟 `.cardlore_expand` 用的是同一招。 */
+.cardlore_wb_tools .menu_button,
+.cardlore_wb_refresh {
+    width: auto;
+    white-space: nowrap;
+}
+
 .cardlore_wb_preview { font-size: 0.86em; }
 
 .cardlore_wb_preview_meta {
@@ -1072,6 +1083,11 @@
         font-size: 16px;
     }
 
+    /* 新书名字输入框：同样按 16px 防 iOS 聚焦放大 */
+    .cardlore_wb_newname {
+        font-size: 16px;
+    }
+
     .cardlore_table {
         font-size: 0.8em;
     }
@@ -1157,6 +1173,42 @@
     #cardlore_ai_save,
     #cardlore_ai_reset {
         flex: 1 1 calc((100% - 6px) / 2);
+    }
+
+    /* 「世界书补充」的三个按钮：跟主工具栏同一套手机布局 —— 主操作（生成条目）独占一行，
+       其余（应用到世界书 / 清空）两等分铺满；同样去 margin、强制单行。
+       修前它们只有 flex-wrap，被 ST 的 width:min-content 压成竖排单字，手机上成了三根高耸黑条。 */
+    .cardlore_wb_tools {
+        justify-content: center;
+    }
+
+    .cardlore_wb_tools .menu_button {
+        margin: 0;
+        justify-content: center;
+        text-align: center;
+        padding: 10px 6px;
+        min-height: 40px;
+        white-space: nowrap;
+    }
+
+    #cardlore_wb_run {
+        flex: 1 1 100%;
+    }
+
+    #cardlore_wb_apply,
+    #cardlore_wb_clear {
+        flex: 1 1 calc((100% - 6px) / 2);
+    }
+
+    /* 目标书那一行：标签 + 下拉 + 刷新，窄屏允许换行；刷新按钮保持横排文字与触控高度 */
+    .cardlore_wb_row {
+        gap: 6px;
+    }
+
+    #cardlore_wb_refresh {
+        min-height: 36px;
+        padding: 6px 12px;
+        font-size: 0.86em;
     }
 }
 
