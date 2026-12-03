@@ -98,6 +98,10 @@
     display: flex;
     flex-direction: column;
     margin: auto;                /* 自适应居中：空间足够时居中；空间不足时顶部对齐并允许弹窗滚动（不裁顶部） */
+    /* 文字色**必须自己取**，不能靠继承：面板底色来自 --SmartThemeBlurTintColor，而有的面板类主题
+       只改 body 的 color、不改这个 tint（实测 AstraProjecta：底色 rgb(23,23,23) + 继承到 rgb(51,48,42)
+       ⇒ 对比度 1.51，整个预览区深字压深底看不清）。原生主题里两者本来就一致，写死这一条不改变观感。 */
+    color: var(--SmartThemeBodyColor, #ddd);
     background: var(--SmartThemeBlurTintColor, #1e1e1e);
     border: 1px solid var(--SmartThemeBorderColor, #444);
     border-radius: 12px;
@@ -148,7 +152,10 @@
     opacity: 0.85;
 }
 
-.cardlore_input {
+/* 高度用 id 选择器：宿主与主题里存在 `... textarea { min-height: 36px }` 这类**复合选择器**规则
+   （实测 AstraProjecta 的嵌套写法就命中 `.text_pole`），优先级高于单类 `.cardlore_input`，
+   会把输入框压到 48px（约 2.5 行）。`#cardlore_input` 稳定压过它们，且不依赖加载顺序。 */
+#cardlore_input {
     width: 100%;
     min-height: 180px;
     resize: vertical;
@@ -1027,7 +1034,7 @@
         font-size: 1.2em;
     }
 
-    .cardlore_input {
+    #cardlore_input {                 /* 同样用 id：宿主的 `textarea { min-height: 36px }` 会压过单类 */
         min-height: 160px;
         font-size: 16px;              /* 防 iOS 聚焦自动放大 */
         white-space: pre-wrap;        /* 长行自动换行，避免手机上横向滚动 */
