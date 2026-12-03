@@ -1,0 +1,4 @@
+# README 的截图只给 GitHub 页面看，不进发布包（git archive 会按 export-ignore 跳过）。
+# 这两条也让 .gitattributes 自己不进包 —— 发布 zip 的文件清单与 v1.3.3 保持一致。
+assets export-ignore
+.gitattributes export-ignore

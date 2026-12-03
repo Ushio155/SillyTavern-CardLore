@@ -4,6 +4,10 @@
 
 SillyTavern 1.18.0 实测 · 移动端窄屏可用 · MIT · [最新发布](https://github.com/Ushio155/SillyTavern-CardLore/releases)
 
+<p align="center"><img src="assets/cardlore-desktop.png" width="700" alt="CardLore 生成器：粘贴素材 → AI 适配 / 解析预览 → 应用"></p>
+<p align="center"><img src="assets/cardlore-mobile.png" width="250" alt="CardLore 手机版式（390px）"><br>
+<sub>手机端（390px）：工具栏固定 3+2 两行，「展开」在输入框右下角</sub></p>
+
 ## 快速开始
 
 ### 安装
@@ -205,6 +209,7 @@ src/budget.js     # 输入体量闸门：8192 输出预算 → 软/硬阈值与�
 src/residue.js    # 「上一版还在」检测：上次建的卡/书还留在列表里就说一句（只提示不拦、绝不代删）
 src/filetext.js   # 素材文件提取：.txt/.md 编码识别(UTF-8→GB18030) + .docx 解压取文
 AI-DISCLOSURE.md  # AI 开发声明（DeepSeek Harness）
+assets/           # 上面两张截图（.gitattributes 里 export-ignore，不进发布包）
 ```
 
 ## 依赖的 ST 内部 API（1.18.0 实测）
